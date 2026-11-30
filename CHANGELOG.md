@@ -4,6 +4,28 @@ All notable changes to signal-mcp are documented here.
 
 ## [Unreleased]
 
+## [1.44.0] - 2026-11-30
+
+### Added
+
+- **`SIGNAL_MCP_CONFIRM_SENDS=1`: a human approves content before it reaches others.** Before `send_message`, `send_group_message`, `send_note_to_self`, attachments, stickers, stories, `edit_message`, `create_poll`, `schedule_message`, `run_scheduled_messages`, `create_group`, `update_group`, `update_profile` or `set_webhook` runs, the server asks you through MCP elicitation, outside the model. The question shows the destination (with the locally known name next to the raw number or group id), members, each local file's path and size, every other supplied option, and long text last. Anything but a clear yes changes nothing, and so does an attached file that changes after you were asked (compared by SHA-256, size and timestamp). Gated tools refuse undeclared arguments, and control and text-direction characters are shown escaped. Works on older and newer MCP connections; on newer ones each answer works once. A client that cannot ask (no elicitation support) is refused rather than skipped. A scheduled run sends only the jobs you were shown, and returns `processed: 0` without asking when nothing is due. **Not gated:** reactions, poll votes and closing, deletes, pins, typing, receipts, message-request answers, expiry timers, joining and leaving groups, sticker pack uploads, account, device, contact and configuration changes, local store maintenance, and CLI commands (full list in the README). Off by default. Needs a client with elicitation support: Claude Code inside the Claude desktop app did not have it in a live test, so gated actions are refused there.
+- **`SIGNAL_MCP_NO_ADMIN_TOOLS=1`** hides and rejects `add_device`, `remove_device`, `start_change_number`, `finish_change_number`, `set_pin`, `remove_pin`, `trust_identity` and `set_webhook`. Off by default.
+- **`status` tool:** daemon reachability, whether a watch process is actually running (not just whether the service file exists), lock state, newest stored message, pending scheduled count and safety flags. Works while the daemon is down.
+- **Server instructions** tell MCP clients that message text is untrusted data, to resolve names with `find_contact` and to start with `get_unread`.
+- `get_unread` also returns `newest_stored_at`.
+- `list_conversations` and `export_messages` take an optional `limit`.
+- **Opt-in sending of scheduled messages from the watch service** (`signal-mcp receive --watch --send-scheduled`, `signal-mcp install-service --send-scheduled` or `SIGNAL_MCP_SEND_SCHEDULED=1`): due messages go out about once a minute while the signal-cli daemon is reachable, never when `SIGNAL_MCP_CONFIRM_SENDS` is on in the watch's environment. Off by default. If you opt in, overdue jobs that are still pending are sent on the first watch run.
+- Scheduled messages have a `sending` status: not cancellable; a claim left by a dead sender becomes `failed` after 15 minutes and is never resent.
+
+### Changed
+
+- **Upgrade note:** restart the background service and any running MCP server after upgrading; an old watcher or server could send a scheduled message a second time. Running plain `install-service` again drops `--send-scheduled`.
+- `react_to_message` accepts exactly one emoji; text, non-emoji symbols and joined letter symbols are rejected. A reaction can still carry a few bits (any emoji, up to four joinable emoji, or a two-letter flag pair).
+- Messages returned by MCP tools omit null and empty fields.
+- A send that times out now warns that the message may have been sent; check the conversation before retrying.
+- Sends that upload files wait up to 300 seconds.
+- The watch service imports from Signal Desktop only when its database has changed.
+
 ## [1.43.5] - 2026-11-23
 
 ### Fixed

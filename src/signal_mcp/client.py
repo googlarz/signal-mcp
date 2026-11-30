@@ -147,6 +147,18 @@ def _find_rpc_failures(obj) -> list[dict]:
     return failures
 
 
+# RPC methods that deliver something to other people or devices: when one times out, signal-cli
+# may well have sent it already, so a blind retry risks a duplicate.
+_DELIVERY_METHODS = frozenset({
+    "send", "sendStory", "sendReaction", "sendTyping", "sendReceipt", "remoteDelete",
+    "sendAdminDelete", "sendPinMessage", "sendUnpinMessage", "sendPollCreate", "sendPollVote",
+    "sendPollTerminate", "sendMessageRequestResponse", "sendContacts", "sendSyncRequest",
+    "updateGroup", "joinGroup", "quitGroup", "terminateGroup",
+})
+_UPLOAD_PARAMS = ("attachment", "previewImage", "quoteAttachment")
+_UPLOAD_TIMEOUT = 300.0  # signal-cli answers only after the upload has finished
+
+
 class _RateLimiter:
     """Token bucket: burst up to `rate` calls then refill at rate/per calls per second."""
 
@@ -473,6 +485,8 @@ class SignalClient:
         }
         if params:
             payload["params"] = params
+            if any(key in params for key in _UPLOAD_PARAMS):
+                timeout = max(timeout, _UPLOAD_TIMEOUT)
 
         async with self._rpc_sem:
             for attempt in range(2):
@@ -488,6 +502,14 @@ class SignalClient:
                         # force=True: we just observed a live connection failure, so the
                         # TTL fast path (which assumes recent health) must not short-circuit this.
                         await self.ensure_daemon(force=True)
+                except httpx.TimeoutException as e:
+                    # httpx timeout messages are often empty, so spell out what happened.
+                    msg = f"signal-cli did not answer '{method}' in time (timed out after {timeout:g}s)."
+                    never_left = isinstance(e, (httpx.ConnectTimeout, httpx.PoolTimeout))
+                    if method in _DELIVERY_METHODS and not never_left:
+                        msg += (" The message may have been sent anyway: check the conversation "
+                                "before retrying, or it could be delivered twice.")
+                    raise SignalError(msg) from e
                 except httpx.HTTPStatusError as e:
                     raise SignalError(f"signal-cli error: {_enhance_error(str(e))}") from e
             else:
@@ -2030,14 +2052,27 @@ class SignalClient:
 
     # ── Scheduled messages ────────────────────────────────────────────────────
 
-    async def process_scheduled_messages(self) -> list[dict]:
-        """Send any scheduled messages that are due now. Returns list of results."""
+    async def process_scheduled_messages(self, ids: list[int] | None = None) -> list[dict]:
+        """Send any scheduled messages that are due now. Returns list of results.
+
+        ids: send only these among the due pending jobs (an empty list sends nothing).
+        Each job is claimed before sending, so concurrent runs never send it twice. A job
+        left claimed by a process that died is reported as failed and never resent.
+        """
         from datetime import datetime as _dt
         from . import store as _store
 
+        stale = await asyncio.to_thread(_store.fail_stale_scheduled_claims)
         due = await asyncio.to_thread(_store.get_pending_scheduled, now=_dt.now())
         results = []
+        if ids is None:
+            results = [{"id": j["id"], "status": "failed", "error": j["error"]} for j in stale]
+        else:
+            wanted = set(ids)
+            due = [job for job in due if job["id"] in wanted]
         for job in due:
+            if not await asyncio.to_thread(_store.claim_scheduled_message, job["id"]):
+                continue  # another process took it, or it was cancelled meanwhile
             try:
                 await self.ensure_daemon()
                 if job["group_id"]:

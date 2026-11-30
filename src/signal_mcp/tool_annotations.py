@@ -18,7 +18,7 @@ READ_ONLY = {
     "list_contacts", "find_contact", "list_groups", "list_conversations", "search_messages",
     "export_messages", "store_stats", "get_own_number", "list_identities", "list_accounts",
     "list_attachments", "list_sticker_packs", "list_scheduled_messages", "get_webhook",
-    "get_profile", "get_user_status", "list_devices", "get_avatar", "get_sticker",
+    "get_profile", "get_user_status", "list_devices", "get_avatar", "get_sticker", "status",
 }
 
 # Can delete or overwrite something that cannot simply be recreated.
@@ -49,7 +49,7 @@ LOCAL_ONLY = {
     "list_attachments", "list_sticker_packs", "list_scheduled_messages", "get_webhook",
     "get_conversation", "get_attachment", "mark_as_unread", "delete_local_messages",
     "clear_local_store", "prune_store", "set_webhook", "schedule_message",
-    "cancel_scheduled_message", "import_desktop", "sync_desktop", "trust_identity",
+    "cancel_scheduled_message", "import_desktop", "sync_desktop", "trust_identity", "status",
 }
 
 
