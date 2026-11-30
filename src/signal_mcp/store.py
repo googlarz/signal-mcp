@@ -6,6 +6,7 @@ import json
 import sqlite3
 import stat
 import threading
+import time
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -137,6 +138,14 @@ def init_db() -> None:
         cols = {r["name"] for r in conn.execute("PRAGMA table_info(messages)")}
         if "extras" not in cols:
             conn.execute("ALTER TABLE messages ADD COLUMN extras TEXT")
+        # Migrate: when a scheduled message was claimed for sending (epoch seconds)
+        sched_cols = {r["name"] for r in conn.execute("PRAGMA table_info(scheduled_messages)")}
+        if "claimed_at" not in sched_cols:
+            try:
+                conn.execute("ALTER TABLE scheduled_messages ADD COLUMN claimed_at INTEGER")
+            except sqlite3.OperationalError as e:
+                if "duplicate column" not in str(e):
+                    raise  # otherwise another process added it first
         # Indexes on recipient must be created after migration (column may have just been added)
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_messages_recipient ON messages(recipient)"
@@ -786,7 +795,7 @@ def get_pending_scheduled(now: datetime | None = None) -> list[dict]:
 
 
 def list_scheduled_messages(include_done: bool = False) -> list[dict]:
-    """Return all scheduled messages, optionally including sent/cancelled ones."""
+    """Return scheduled messages not yet finished, optionally also sent/cancelled/failed ones."""
     init_db()
     with _db() as conn:
         if include_done:
@@ -795,16 +804,62 @@ def list_scheduled_messages(include_done: bool = False) -> list[dict]:
             ).fetchall()
         else:
             rows = conn.execute(
-                "SELECT * FROM scheduled_messages WHERE status = 'pending' ORDER BY send_at ASC"
+                "SELECT * FROM scheduled_messages WHERE status IN ('pending', 'sending')"
+                " ORDER BY send_at ASC"
             ).fetchall()
         return [dict(r) for r in rows]
+
+
+# Far longer than any send can take, so an older claim belongs to a process that died.
+_STALE_CLAIM_SECONDS = 15 * 60
+
+
+def claim_scheduled_message(row_id: int) -> bool:
+    """Take a pending job for sending (pending -> sending). False if it is no longer pending.
+
+    The conditional UPDATE is atomic, so only one process can ever send a given job.
+    """
+    init_db()
+    with _db() as conn:
+        cur = conn.execute(
+            "UPDATE scheduled_messages SET status = 'sending', claimed_at = ?"
+            " WHERE id = ? AND status = 'pending'",
+            (int(time.time()), row_id),
+        )
+        return cur.rowcount == 1
+
+
+def fail_stale_scheduled_claims() -> list[dict]:
+    """Mark jobs whose sender died mid-send as failed. Returns [{"id", "error"}] for them.
+
+    They never go back to pending: the dead process may have sent the message before it
+    could record that, so a retry could deliver it twice.
+    """
+    init_db()
+    cutoff = int(time.time()) - _STALE_CLAIM_SECONDS
+    error = ("Interrupted while sending: the message may have been sent. Check the conversation "
+             "before scheduling it again.")
+    stale = "status = 'sending' AND COALESCE(claimed_at, 0) < ?"
+    failed = []
+    with _db() as conn:
+        ids = [r["id"] for r in conn.execute(
+            f"SELECT id FROM scheduled_messages WHERE {stale}", (cutoff,))]
+        for row_id in ids:
+            cur = conn.execute(
+                "UPDATE scheduled_messages SET status = 'failed', error = ?"
+                f" WHERE id = ? AND {stale}",
+                (error, row_id, cutoff),
+            )
+            if cur.rowcount == 1:
+                failed.append({"id": row_id, "error": error})
+    return failed
 
 
 def mark_scheduled_sent(row_id: int) -> None:
     init_db()
     with _db() as conn:
         conn.execute(
-            "UPDATE scheduled_messages SET status = 'sent' WHERE id = ?", (row_id,)
+            "UPDATE scheduled_messages SET status = 'sent', error = NULL WHERE id = ?", (row_id,)
         )
 
 

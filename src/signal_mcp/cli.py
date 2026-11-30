@@ -2,11 +2,13 @@
 
 import asyncio
 import json
+import os
 import plistlib
 import shlex
 import signal
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import click
@@ -27,6 +29,64 @@ from .config import (
 
 def run(coro):
     return asyncio.run(coro)
+
+
+_WATCH_SCHEDULE_INTERVAL = 60.0  # seconds between scheduled-message checks in watch mode
+
+
+def _env_on(name: str) -> bool:
+    # same truthy values as the MCP server's SIGNAL_MCP_CONFIRM_SENDS
+    return os.environ.get(name, "").lower() in ("1", "true", "yes")
+
+
+class _WatchScheduler:
+    """Sends due scheduled messages from `receive --watch`; never raises for a failed run."""
+
+    def __init__(self, client: SignalClient, quiet: bool):
+        self._client = client
+        self._quiet = quiet
+        self._next_run = 0.0
+        self._notice: str | None = None  # last "not sending" reason, so it isn't logged every minute
+
+    def _log(self, text: str) -> None:
+        if not self._quiet:
+            click.echo(f"[watch] {text}", err=True)
+
+    def _hold(self, reason: str) -> None:
+        if reason != self._notice:
+            self._notice = reason
+            self._log(reason)
+
+    async def tick(self) -> None:
+        now = time.monotonic()
+        if now < self._next_run:
+            return
+        self._next_run = now + _WATCH_SCHEDULE_INTERVAL
+        try:
+            await self._send_due()
+        except Exception as e:
+            self._log(f"scheduled send error: {e}")
+
+    async def _send_due(self) -> None:
+        for job in await asyncio.to_thread(_store.fail_stale_scheduled_claims):
+            self._log(f"scheduled message id={job['id']} failed: {job['error']}")
+        if not await asyncio.to_thread(_store.get_pending_scheduled):
+            self._notice = None
+            return
+        if _env_on("SIGNAL_MCP_CONFIRM_SENDS"):
+            self._hold("SIGNAL_MCP_CONFIRM_SENDS is on: due scheduled messages are not sent automatically")
+            return
+        # Never start a daemon from here, and don't claim jobs that could only fail.
+        if not await self._client._daemon_alive():
+            self._hold("scheduled messages are due but the signal-cli daemon is not reachable; "
+                       "leaving them pending")
+            return
+        self._notice = None
+        for r in await self._client.process_scheduled_messages():
+            if r["status"] == "sent":
+                self._log(f"sent scheduled message id={r['id']}")
+            else:
+                self._log(f"scheduled message id={r['id']} failed: {r['error']}")
 
 
 @click.group()
@@ -106,19 +166,31 @@ def send_group(group_id: str, message: str, formatting: bool, **options):
 @click.option("--json", "as_json", is_flag=True, help="Output newline-delimited JSON (one object per message)")
 @click.option("--webhook", "webhook_url", default=None,
               help="POST each message as JSON to this URL (overrides SIGNAL_MCP_WEBHOOK env var and saved config)")
-def receive(watch: bool, timeout: int, interval: int, as_json: bool, webhook_url: str | None):
+@click.option("--send-scheduled", is_flag=True,
+              help="With --watch: also send due scheduled messages (or set SIGNAL_MCP_SEND_SCHEDULED=1)")
+def receive(watch: bool, timeout: int, interval: int, as_json: bool, webhook_url: str | None,
+            send_scheduled: bool):
     """Receive incoming messages.
+
+    Scheduled messages are not sent unless you opt in with --watch --send-scheduled (or
+    SIGNAL_MCP_SEND_SCHEDULED=1). Due ones are then sent about once a minute while the
+    signal-cli daemon is reachable, never when SIGNAL_MCP_CONFIRM_SENDS is on.
 
     \b
     Examples:
       signal-mcp receive                          # one-shot, human output
       signal-mcp receive --watch                  # continuous watch, human output
+      signal-mcp receive --watch --send-scheduled # also send due scheduled messages
       signal-mcp receive --watch --json           # continuous JSON stream (newline-delimited)
       signal-mcp receive --watch --webhook http://localhost:8080/signal
       SIGNAL_MCP_WEBHOOK=http://... signal-mcp receive --watch
     """
     from .config import get_webhook_url
     from .webhook import post_webhook_batch
+
+    if send_scheduled and not watch:
+        raise click.UsageError("--send-scheduled requires --watch")
+    send_scheduled = send_scheduled or _env_on("SIGNAL_MCP_SEND_SCHEDULED")
 
     # Resolve webhook URL: flag > env/config
     effective_webhook = webhook_url or get_webhook_url()
@@ -152,19 +224,26 @@ def receive(watch: bool, timeout: int, interval: int, as_json: bool, webhook_url
                 if effective_webhook and messages:
                     await post_webhook_batch(effective_webhook, messages)
             else:
-                from .desktop import sync_from_desktop, SIGNAL_DB, DesktopImportBusy, DesktopImportError
+                from .desktop import (sync_from_desktop, db_fingerprint, SIGNAL_DB,
+                                      DesktopImportBusy, DesktopImportError)
                 use_desktop = SIGNAL_DB.exists()
+                imported_state = None  # Desktop DB fingerprint at the last successful import
                 if not as_json:
                     if use_desktop:
                         click.echo("Watching for messages via Signal Desktop DB (Ctrl+C to stop)…", err=True)
                     else:
                         click.echo("Watching for messages via signal-cli (Ctrl+C to stop)…", err=True)
+                scheduler = _WatchScheduler(client, quiet=as_json) if send_scheduled else None
                 while True:
                     try:
                         if use_desktop:
-                            result = await asyncio.to_thread(sync_from_desktop)
-                            if result["imported"] > 0 and not as_json:
-                                click.echo(f"[watch] synced {result['imported']} new messages", err=True)
+                            # taken before the import, so writes arriving during it count next cycle
+                            state = db_fingerprint()
+                            if state is None or state != imported_state:
+                                result = await asyncio.to_thread(sync_from_desktop)
+                                imported_state = state
+                                if result["imported"] > 0 and not as_json:
+                                    click.echo(f"[watch] synced {result['imported']} new messages", err=True)
                         else:
                             messages = await client.receive_direct(timeout=timeout)
                             if messages:
@@ -188,6 +267,8 @@ def receive(watch: bool, timeout: int, interval: int, as_json: bool, webhook_url
                     except Exception as e:
                         if not as_json:
                             click.echo(f"[watch] receive error: {e}", err=True)
+                    if scheduler:
+                        await scheduler.tick()
                     await asyncio.sleep(interval)
     try:
         run(_run())
@@ -953,11 +1034,16 @@ def _service_path(signal_cli: str | None, binary_args: list[str]) -> str:
 
 
 @cli.command("install-service")
-def install_service():
+@click.option("--send-scheduled", is_flag=True,
+              help="Let the service send due scheduled messages (off by default)")
+def install_service(send_scheduled: bool):
     """Install a background service to auto-receive Signal messages (macOS LaunchAgent or Linux systemd)."""
     import platform
     import shutil
     binary_args = _find_binary_args()
+    watch_args = [*binary_args, "receive", "--watch"]
+    if send_scheduled:
+        watch_args.append("--send-scheduled")
     signal_cli = shutil.which("signal-cli")
     service_path = _service_path(signal_cli, binary_args)
     log_dir = Path.home() / ".local" / "share" / "signal-mcp"
@@ -969,7 +1055,7 @@ def install_service():
     if platform.system() == "Darwin":
         plist = plistlib.dumps({
             "Label": PLIST_LABEL,
-            "ProgramArguments": [*binary_args, "receive", "--watch"],
+            "ProgramArguments": watch_args,
             "EnvironmentVariables": {"PATH": service_path},
             "RunAtLoad": True,
             "KeepAlive": True,
@@ -997,7 +1083,7 @@ Description=signal-mcp message watcher
 After=network.target
 
 [Service]
-ExecStart={shlex.join([*binary_args, "receive", "--watch"])}
+ExecStart={shlex.join(watch_args)}
 Environment="PATH={service_path}"
 Restart=always
 RestartSec=5
@@ -1129,8 +1215,9 @@ def schedule_send(recipient: str, message: str, send_at: str, is_group: bool):
 
     Use 'signal-mcp scheduled' to list pending jobs and
     'signal-mcp cancel-scheduled ID' to cancel one.
-    Nothing sends them by itself: run 'signal-mcp run-scheduled' (for example from cron)
-    to deliver whatever is due.
+    Nothing sends them by itself by default: run 'signal-mcp run-scheduled' (for example
+    from cron), or opt the watcher in with 'signal-mcp receive --watch --send-scheduled'
+    ('signal-mcp install-service --send-scheduled' for the background service).
     """
     from datetime import datetime as _dt
     for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M"):

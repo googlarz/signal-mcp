@@ -726,6 +726,25 @@ def _run_desktop_import(db_path: Path, config_path: Path, progress_cb, since_ms:
             plain_db.unlink(missing_ok=True)
 
 
+def db_fingerprint() -> tuple | None:
+    """(mtime_ns, size) of the Signal Desktop DB and of its -wal file (None if absent).
+
+    Equal values mean nothing was written in between. Returns None when that can't be told,
+    which callers must treat as "changed".
+    """
+    stats = []
+    for path in (str(SIGNAL_DB), f"{SIGNAL_DB}-wal"):
+        try:
+            st = os.stat(path)
+        except FileNotFoundError:
+            stats.append(None)
+        except OSError:
+            return None
+        else:
+            stats.append((st.st_mtime_ns, st.st_size))
+    return tuple(stats) if stats[0] is not None else None
+
+
 def sync_from_desktop(progress_cb=None, signal_dir: Path | None = None) -> dict:
     """
     Incremental sync from Signal Desktop: imports only messages newer than the last sync.

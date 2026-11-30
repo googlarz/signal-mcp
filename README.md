@@ -221,6 +221,10 @@ signal-cli only delivers messages when polled. Install the background service so
 signal-mcp install-service   # starts on login, works on macOS and Linux
 ```
 
+The service only captures messages. To also let it send due [scheduled messages](#scheduling), install it with `signal-mcp install-service --send-scheduled`. Running plain `signal-mcp install-service` again rewrites the service without `--send-scheduled`, so repeat the flag if you want to keep it.
+
+**After upgrading, restart everything that is still running the old version** — the background service and any MCP server (restart your MCP client). An old watcher or server does not claim scheduled jobs before sending, so running it next to the new one could send a scheduled message twice.
+
 ### Step 7 — (Optional) Read-only mode
 
 Set `SIGNAL_MCP_READONLY=1` in the environment to restrict the server to read-only
@@ -229,6 +233,22 @@ send, edit, delete, or otherwise mutate your Signal account — messages, contac
 groups, devices, and settings — are hidden from tool listings and rejected if
 called directly. Useful when connecting an AI client you don't fully trust with
 write access to your real Signal account.
+
+### Approve every send
+
+> **Check your client first.** This works only if your MCP client supports elicitation. In a live test (November 2026), Claude Code inside the Claude desktop app did not, so every gated action was refused. Other clients have not been tested live.
+
+Set `SIGNAL_MCP_CONFIRM_SENDS=1` and the server asks you to approve content before it reaches anyone else. The question is asked by your MCP client through MCP elicitation, so the model cannot answer it for you. Both older MCP connections (the server asks) and newer ones (the server returns the question and the client retries with your answer; each answer works once) are supported. If your client does not support elicitation, these calls are refused with a message saying so. Client support varies; test with one harmless message first.
+
+- **Asks before:** `send_message`, `send_group_message`, `send_note_to_self`, `send_attachment`, `send_group_attachment`, `send_sticker`, `send_group_sticker`, `send_story`, `edit_message`, `create_poll`, `schedule_message`, `run_scheduled_messages`, `create_group`, `update_group`, `update_profile` and `set_webhook`.
+- **You see:** the destination (with the contact or group name when known locally, next to the raw number or id), members, local files with path and size, then every other option the assistant supplied, with long text last. For scheduled messages you also see when they are due. A file whose content, size or timestamp changes after you were asked is refused (content is compared by SHA-256). These tools also refuse arguments they do not declare, and the question shows control and text-direction characters escaped.
+- **Scheduled messages:** `schedule_message` approval covers the later delivery. `run_scheduled_messages` asks again and sends only the jobs shown to you. With nothing due it returns `processed: 0` without asking. A job that falls due while you decide is not sent with that approval; on newer MCP connections you are asked again with the updated list.
+- **Not gated:** these run without asking, even though several are visible to others: `react_to_message` (limited to a single emoji, which can still carry a few bits: any emoji, up to four emoji from the joinable set, or any two-letter flag pair), `vote_poll`, `terminate_poll`, `delete_message`, `delete_group_message`, `admin_delete_message`, `pin_message`, `unpin_message`, `set_typing`, `send_read_receipt`, `send_message_request_response`, `set_expiration_timer`, `join_group`, `leave_group`, `terminate_group`, `upload_sticker_pack` (publishes a sticker pack), `add_sticker_pack`, `update_account` (including your username), `update_configuration`, `update_contact`, `block_contact`, `unblock_contact`, `remove_contact`, `send_contacts_sync`, `send_sync_request`, `receive_messages`, `receive_direct`, `cancel_scheduled_message`, `mark_as_unread`, `import_desktop`, `sync_desktop`, `prune_store`, `delete_local_messages`, `clear_local_store`, and the account tools `add_device`, `remove_device`, `update_device`, `trust_identity`, `set_pin`, `remove_pin`, `start_change_number`, `finish_change_number` and `submit_rate_limit_challenge`.
+- **Outside this setting:** CLI commands you run yourself. The setting belongs to the process that has it: the background service does not inherit it from your MCP client, so if you let the service send scheduled messages, it also sends jobs that were never approved here (queued with the CLI, or while the setting was off).
+
+### Disable account-control tools
+
+Set `SIGNAL_MCP_NO_ADMIN_TOOLS=1` to hide and reject `add_device`, `remove_device`, `start_change_number`, `finish_change_number`, `set_pin`, `remove_pin`, `trust_identity` and `set_webhook` — the tools that change who controls the account or where messages go. Off by default.
 
 ## Troubleshooting
 
@@ -255,11 +275,11 @@ Start with `signal-mcp doctor` — it checks signal-cli, your linked account, th
 | `send_note_to_self` | Save a note to yourself (Signal's saved messages). |
 | `receive_messages` | Poll for new incoming messages and delivery receipts. Optional `max_messages`. |
 | `receive_direct` | Receive by calling signal-cli directly (no daemon) — for when the background service isn't running. Optional `max_messages` and `ignore_*` filters. |
-| `get_unread` | Get messages not yet marked as read from local store. |
+| `get_unread` | Get messages not yet marked as read from local store. Also returns `newest_stored_at`, to show how current the store is. |
 | `edit_message` | Edit a previously sent message (DM or group). Updates local store. Incoming edits from contacts also update the stored copy in-place. |
 | `delete_message` | Remote-delete (unsend) a sent DM. |
 | `delete_group_message` | Remote-delete a sent group message. |
-| `react_to_message` | React to a message with an emoji (DM or group). Set `remove=true` to unreact. |
+| `react_to_message` | React to a message with a single emoji (DM or group). Set `remove=true` to unreact. |
 | `pin_message` | Pin a message in a DM or group conversation. |
 | `unpin_message` | Unpin a message in a DM or group conversation. |
 | `admin_delete_message` | Group admin: delete any message in a group you administer. |
@@ -297,7 +317,7 @@ Start with `signal-mcp doctor` — it checks signal-cli, your linked account, th
 | `update_profile` | Update your own name, about text, or avatar. |
 | `get_own_number` | Get the Signal number this server is running as. |
 
-> **Message output** now carries everything signal-cli reports for incoming messages, when present: `mentions` (with `body_resolved`, the text with `@name` in place of the placeholder), `text_styles`, `previews`, `quote` (author and text), `voice_note`, `sticker`, polls (`poll_create` / `poll_vote` / `poll_terminate`), pins, story replies and shared contacts. Remote and admin deletes flag the stored message (`remote_deleted`, `admin_deleted_by`) instead of erasing your local copy.
+> Null and empty fields are left out of messages returned by MCP tools. **Message output** carries everything signal-cli reports for incoming messages, when present: `mentions` (with `body_resolved`, the text with `@name` in place of the placeholder), `text_styles`, `previews`, `quote` (author and text), `voice_note`, `sticker`, polls (`poll_create` / `poll_vote` / `poll_terminate`), pins, story replies and shared contacts. Remote and admin deletes flag the stored message (`remote_deleted`, `admin_deleted_by`) instead of erasing your local copy.
 
 ### Groups
 
@@ -314,7 +334,8 @@ Start with `signal-mcp doctor` — it checks signal-cli, your linked account, th
 
 | Tool | Description |
 |---|---|
-| `list_conversations` | All conversations ordered by most recent message. |
+| `list_conversations` | All conversations ordered by most recent message. Optional `limit`. |
+| `status` | Is the daemon reachable, is a watch process running, newest stored message, pending scheduled count and safety flags. Works while the daemon is down. |
 | `get_conversation` | Message history with a contact or group. Supports `since`, `limit`, and `offset` for pagination. |
 | `search_messages` | Full-text search (FTS5) across all stored messages. Supports `sender`, `since`/`until` (ISO date range; `until` exclusive), `limit`, and `offset`. |
 | `store_stats` | Total message count, oldest and newest message dates. |
@@ -358,10 +379,14 @@ Start with `signal-mcp doctor` — it checks signal-cli, your linked account, th
 
 | Tool | Description |
 |---|---|
-| `schedule_message` | Queue a message for later (`send_at`, ISO datetime) to a contact or group. |
-| `list_scheduled_messages` | List queued messages (`include_done` adds sent, cancelled and failed ones). |
+| `schedule_message` | Queue a message for later (`send_at`, local ISO datetime) to a contact or group. |
+| `list_scheduled_messages` | List pending and sending messages (`include_done` adds sent, cancelled and failed ones). |
 | `cancel_scheduled_message` | Cancel a pending scheduled message by id. |
-| `run_scheduled_messages` | Send everything that is due now. Nothing sends scheduled messages by itself — call this tool, or run `signal-mcp run-scheduled` (e.g. from cron). |
+| `run_scheduled_messages` | Send everything that is due now. |
+
+Due messages are sent when you call `run_scheduled_messages` or run `signal-mcp run-scheduled` (e.g. from cron). The watch service can send them for you, about once a minute while the signal-cli daemon is reachable, but only if you opt in: `signal-mcp install-service --send-scheduled` (or `signal-mcp receive --watch --send-scheduled`, or `SIGNAL_MCP_SEND_SCHEDULED=1`). It never does so when `SIGNAL_MCP_CONFIRM_SENDS` is on in its environment. Opting in also sends overdue jobs that are still pending, so check `signal-mcp scheduled` first.
+
+A job is `sending` while it is being delivered and can no longer be cancelled. If the sender dies mid-send, a later run marks the job `failed` once the claim is 15 minutes old. It is never resent, because it may already have been delivered.
 
 ### Webhooks
 
@@ -380,7 +405,7 @@ Start with `signal-mcp doctor` — it checks signal-cli, your linked account, th
 | `get_attachment` | Get details about a downloaded attachment by filename; if it is not in the local attachments folder it is fetched from signal-cli by attachment id. |
 | `clear_local_store` | Delete ALL locally stored messages (requires `confirm: true`). Does not unsend from Signal. |
 | `delete_local_messages` | Delete locally stored messages for one contact or group. |
-| `export_messages` | Export stored messages as JSON or CSV. Supports `recipient` and `since` filters. |
+| `export_messages` | Export stored messages as JSON or CSV. Supports `recipient` and `since` filters, and `limit` (newest N). |
 
 ## CLI Usage
 
@@ -447,6 +472,7 @@ signal-mcp export --since 2024-01-01                       # messages from date
 signal-mcp schedule-send +1234567890 "Happy birthday!" --at "2027-01-01 09:00"
 signal-mcp scheduled                       # list; cancel with: signal-mcp cancel-scheduled <id>
 signal-mcp run-scheduled                   # send whatever is due now
+signal-mcp receive --watch --send-scheduled  # opt in: watch and send due messages
 
 # Stories & webhooks
 signal-mcp story photo.jpg
@@ -462,6 +488,7 @@ signal-mcp sync-desktop                    # incremental: only new messages sinc
 
 # Background service (macOS LaunchAgent or Linux systemd)
 signal-mcp install-service    # auto-starts on login, captures all messages
+signal-mcp install-service --send-scheduled  # ... and sends due scheduled messages
 signal-mcp uninstall-service
 
 # MCP server (for Claude Code)
@@ -522,7 +549,7 @@ The daemon starts automatically on first use. Attachments are saved to `~/Downlo
 
 signal-mcp wraps the [signal-cli JSON-RPC daemon](https://github.com/AsamK/signal-cli/blob/master/man/signal-cli.1.adoc). Here's what is and isn't covered:
 
-### Covered (81 tools)
+### Covered (82 tools)
 
 | signal-cli command | signal-mcp tool |
 |---|---|
@@ -568,7 +595,7 @@ signal-mcp wraps the [signal-cli JSON-RPC daemon](https://github.com/AsamK/signa
 | `startChangeNumber` / `finishChangeNumber` | `start_change_number` / `finish_change_number` |
 | `submitRateLimitChallenge` | `submit_rate_limit_challenge` |
 
-Plus tools with no direct signal-cli equivalent: `get_conversation`, `search_messages`, `list_conversations`, `store_stats`, `import_desktop`, `sync_desktop`, `export_messages`, `mark_as_unread`, `clear_local_store`, `delete_local_messages`, `prune_store`.
+Plus tools with no direct signal-cli equivalent: `get_conversation`, `search_messages`, `list_conversations`, `store_stats`, `import_desktop`, `sync_desktop`, `export_messages`, `mark_as_unread`, `clear_local_store`, `delete_local_messages`, `prune_store`, `status`, and the scheduling tools.
 
 ### Not covered
 
@@ -591,7 +618,7 @@ uv run pytest
 uv run pytest --cov --cov-report=term-missing
 ```
 
-573 tests, 100% line coverage across all modules. All tests are fully mocked — no signal-cli installation or Signal account required to run them.
+All tests are fully mocked — no signal-cli installation or Signal account required to run them.
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for how to add new tools.
 
