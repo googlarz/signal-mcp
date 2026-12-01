@@ -4,6 +4,7 @@ import json
 import os
 import re
 import subprocess
+import zipfile
 from pathlib import Path
 
 DAEMON_PORT = 7583
@@ -39,6 +40,67 @@ def validate_send_path(path: str) -> Path:
         allowed = ", ".join(str(r) for r in SEND_ROOTS)
         raise ValueError(f"'{path}' is outside the allowed folders ({allowed}). Set SIGNAL_MCP_SEND_ROOTS to change this.")
     return resolved
+
+
+def _unique_keys(pairs: list) -> dict:
+    # parsers disagree on which duplicate counts, so what we check might not be what gets uploaded
+    if len(dict(pairs)) != len(pairs):
+        raise ValueError("duplicate key")
+    return dict(pairs)
+
+
+def _spelled_exactly(folder: Path, name: str) -> Path | None:
+    """The path *name* leads to from *folder* if every step is a directory entry with exactly that
+    name and no link, else None. A file system that ignores case or Unicode normalisation would
+    otherwise open a file that is listed under another name."""
+    current = folder
+    for part in name.split("/"):
+        if part == "..":
+            current = current.parent
+        elif part not in ("", "."):
+            if part not in os.listdir(current) or (current / part).is_symlink():
+                return None
+            current = current / part
+    return current
+
+
+def check_sticker_pack(path: str) -> tuple[Path, set[str]]:
+    """The resolved sticker pack and the real paths of the files its manifest names (none for a zip).
+
+    signal-cli reads the manifest's "file" values relative to its folder without keeping them inside
+    it, so a "../" name or a link would publish any file. Raises ValueError unless every named file
+    is a visible file inside that folder, spelled as it is there and not reached through a link, and
+    the pack is a manifest.json or a zip."""
+    pack = validate_send_path(path)
+    if not pack.is_file():
+        raise ValueError("The sticker pack path is not a file.")
+    if pack.name.endswith(".zip"):
+        if not zipfile.is_zipfile(pack):
+            raise ValueError("The sticker pack is not a valid zip file.")
+        return pack, set()
+    if pack.name != "manifest.json":
+        raise ValueError("A sticker pack must be a file named manifest.json, or a .zip file.")
+    named = set()
+    try:
+        manifest = json.loads(pack.read_bytes(), object_pairs_hook=_unique_keys)
+        stickers, cover = manifest["stickers"], manifest.get("cover")
+        if not isinstance(stickers, list):
+            raise TypeError("stickers is not a list")
+        for entry in [*stickers, *([] if cover is None else [cover])]:
+            # signal-cli joins the name to the folder, also one starting with "/"
+            target = Path(os.path.realpath(os.path.join(pack.parent, entry["file"].lstrip("/"))))
+            if not target.is_relative_to(pack.parent):
+                raise ValueError("it names a file outside its folder")
+            if any(part.startswith(".") for part in target.relative_to(pack.parent).parts):
+                raise ValueError("it names a hidden file")
+            if not target.is_file():
+                raise ValueError("it names a file that does not exist")
+            if _spelled_exactly(pack.parent, entry["file"]) != target:
+                raise ValueError("it names a file through a link, or spelled differently than in the folder")
+            named.add(str(target))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as e:
+        raise ValueError(f"The sticker pack manifest is refused: {e}.") from e
+    return pack, named
 
 
 # signal-cli stores account data here

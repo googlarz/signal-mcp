@@ -11,7 +11,9 @@ import re
 import secrets
 import stat
 import subprocess
+import unicodedata
 from datetime import datetime
+from pathlib import Path
 
 from mcp.server import Server, ServerRequestContext
 from mcp.server.stdio import stdio_server
@@ -33,7 +35,7 @@ from mcp.types import (
 from .client import SignalClient, SignalError
 from .config import check_signal_cli_version, is_service_installed, lock_is_live
 from .tool_annotations import annotations_for
-from . import __version__, config as _config, desktop as _desktop, store as _store
+from . import __version__, config as _config, desktop as _desktop, mac_dialog as _mac_dialog, store as _store
 
 app = Server(
     "signal-mcp",
@@ -69,14 +71,14 @@ _ADMIN_TOOLS = {
 }
 
 # SIGNAL_MCP_CONFIRM_SENDS=1: tools that deliver content to other people (messages, group and
-# profile text, a webhook) first ask the human through MCP elicitation, outside the model. A client
-# that cannot ask gets a refusal.
+# profile text, a webhook, a public sticker pack) first ask the human outside the model: through MCP
+# elicitation, or, if the client lacks it, a native macOS dialog. Otherwise the call is refused.
 _CONFIRM_SENDS = os.environ.get("SIGNAL_MCP_CONFIRM_SENDS", "").lower() in ("1", "true", "yes")
 _CONFIRM_TOOLS = {
     "send_message", "send_group_message", "send_note_to_self", "send_story", "send_attachment",
     "send_group_attachment", "send_sticker", "send_group_sticker", "run_scheduled_messages",
     "edit_message", "create_poll", "schedule_message", "create_group", "update_group",
-    "update_profile", "set_webhook",
+    "update_profile", "set_webhook", "upload_sticker_pack",
 }
 
 # Approvals asked by returning InputRequiredResult (connections without a server-to-client request
@@ -1618,6 +1620,7 @@ TOOLS += [
         description=(
             "Publish a new sticker pack made from your own images to Signal's servers and get a shareable signal.art link. "
             "path (required): local path to a manifest.json (with the sticker images next to it) or to a zip containing the manifest and images. "
+            "A manifest may only name non-hidden files inside its own folder. "
             "The file must be inside an allowed folder (~/Downloads/signal-attachments, ~/Downloads, ~/Desktop, ~/Documents, or the SIGNAL_MCP_SEND_ROOTS list) and not in a hidden folder. "
             "The pack is public to anyone with the link and cannot be deleted through this tool. "
             "Invalid packs or oversized images return an error. Returns {url}. "
@@ -1948,18 +1951,44 @@ _TEXT_KEYS = (
 _PERSON_KEYS = {"quote_author", "story_author", "target_author"}
 
 
-# Control characters (other than tab and line breaks) and direction overrides can redraw or reorder
-# what the human reads.
-_UNSAFE_CHARS = re.compile("[\x00-\x08\x0e-\x1b\x1f\x7f-\x84\x86-\x9f\u202a-\u202e\u2066-\u2069]")
+# Control characters can redraw what the human reads; format characters (Unicode category Cf: zero
+# width characters, direction marks and overrides, soft hyphen, tags) hide or reorder it; tabs pad it.
+# Also escaped: private-use characters and others that usually show as nothing (grapheme joiner,
+# variation selectors, Khmer inherent vowels, object replacement, musical null notehead, and the
+# unassigned code points reserved as ignorable).
+_UNSAFE_CHARS = re.compile(
+    "[\x00-\x09\x0e-\x1b\x1f\x7f-\x84\x86-\x9f"
+    "\u034f\u17b4\u17b5\u180b-\u180d\u180f\u2065\ufe00-\ufe0f\ufff0-\ufff8\ufffc"
+    "\U0001d159\U000e0000-\U000e0fff]"
+)
+# What belongs to an emoji stays: a joiner between two emoji, the style selector after an emoji or
+# in a keycap, and the tag sequences of the England, Scotland and Wales flags.
+_EMOJI_SELECTOR = re.compile(f"{_EMOJI_ANY}([\ufe0e\ufe0f])|[0-9#*](\ufe0f)(?=\u20e3)")
+_EMOJI_JOINER = re.compile(
+    f"{_EMOJI_JOINABLE}[\ufe0f\U0001f3fb-\U0001f3ff]{{0,2}}(\u200d)(?={_EMOJI_JOINABLE})"
+)
+_FLAG_TAGS = re.compile("\U0001f3f4(?:{})\U000e007f".format("|".join(
+    "".join(chr(0xE0000 + ord(letter)) for letter in region) for region in ("gbeng", "gbsct", "gbwls")
+)))
+
+
+def _visible(line: str) -> str:
+    kept = {match.start(1) for match in _EMOJI_JOINER.finditer(line)}
+    kept.update(match.start(match.lastindex) for match in _EMOJI_SELECTOR.finditer(line))
+    kept.update(i for match in _FLAG_TAGS.finditer(line) for i in range(*match.span()))
+    shown = []
+    for i, char in enumerate(line):
+        if i not in kept and (_UNSAFE_CHARS.match(char) or unicodedata.category(char) in ("Cf", "Co")):
+            code = ord(char)
+            char = f"\\u{code:04x}" if code <= 0xFFFF else f"\\U{code:08x}"
+        shown.append(char)
+    return "".join(shown)
 
 
 def _indented(value) -> str:
     """Text for the preview: continuation lines are indented, so message text cannot pose as further
-    preview lines, and unsafe characters are shown escaped."""
-    return "\n    ".join(
-        _UNSAFE_CHARS.sub(lambda match: f"\\u{ord(match.group()):04x}", line)
-        for line in str(value).splitlines()
-    )
+    preview lines, and invisible or unsafe characters are shown escaped."""
+    return "\n    ".join(_visible(line) for line in str(value).splitlines())
 
 
 def _named(ident) -> str:
@@ -2035,9 +2064,78 @@ def _preview_rank(key: str, lines: list[str]) -> tuple:
     return (1, 0, key)
 
 
-def _file_state(arguments: dict) -> list[tuple]:
+_MAX_PACK_ENTRIES = 250  # Signal allows 200 stickers in a pack
+
+
+class _Unshowable(Exception):
+    """Why a call cannot be shown honestly to the human."""
+
+
+def _sticker_pack_files(path) -> list[tuple[str, bool]]:
+    """(file, named by the manifest) for every file in a manifest's folder; empty for a zip, which is
+    uploaded itself. Raises _Unshowable for a pack the client would refuse or that cannot be listed."""
+    try:
+        pack, named = _config.check_sticker_pack(str(path))
+        if pack.name.endswith(".zip"):
+            return []
+        folder = pack.parent
+        files: list[str] = []
+        entries = 0
+
+        def fail(error: OSError):
+            raise error
+
+        for root, dirs, names in os.walk(folder, onerror=fail):
+            entries += len(dirs) + len(names)
+            if entries > _MAX_PACK_ENTRIES:
+                raise _Unshowable(
+                    f"The manifest's folder holds more than {_MAX_PACK_ENTRIES} entries; put the pack in "
+                    "a folder of its own."
+                )
+            for entry in dirs + names:
+                full = os.path.join(root, entry)
+                shown = _indented(os.path.relpath(full, folder))[:100]
+                if os.path.islink(full) and not os.path.exists(full):
+                    raise _Unshowable(f"The sticker pack folder has a broken link: {shown}. Remove it.")
+                if not Path(os.path.realpath(full)).is_relative_to(folder):
+                    raise _Unshowable(f"The sticker pack folder has a link that leads outside it: {shown}.")
+            files += [os.path.join(root, name) for name in names]
+        listing = [(file, file in named) for file in sorted(files)]
+        if named - {file for file, published in listing if published}:
+            raise _Unshowable("A file the manifest names is not marked as published in the list.")
+        return listing
+    except ValueError as e:
+        raise _Unshowable(str(e)) from e
+    except OSError as e:
+        raise _Unshowable(f"The sticker pack cannot be read ({e}).") from e
+
+
+def _sticker_pack_lines(path, files: list[tuple[str, bool]]) -> list[str]:
+    lines = ["To: Signal's servers. The pack becomes publicly accessible to anyone who has its link."]
+    if not files:
+        return lines + [_file_line("Sticker pack zip", path)]
+    folder = os.path.dirname(os.path.realpath(os.path.expanduser(str(path))))
+    lines.append(_file_line("Sticker pack manifest", path))
+    lines.append(
+        f"Files in its folder ({len(files)}). PUBLISHED: named by the manifest, published with its "
+        "title and author."
+    )
+    for file, named in files:
+        mark = "PUBLISHED" if named else "not named"
+        shown = _indented(os.path.relpath(file, folder))
+        lines.append(f"- [{mark}] {shown} ({os.path.getsize(file)} bytes)")
+    return lines
+
+
+def _call_files(name: str, arguments: dict) -> tuple[list, list[tuple]]:
+    """The sticker pack folder listing (else empty) and the state of every file the call would upload."""
+    pack = _sticker_pack_files(arguments["path"]) if name == "upload_sticker_pack" else []
+    return pack, _file_state(arguments, [file for file, _ in pack])
+
+
+def _file_state(arguments: dict, extra: list[str] | tuple = ()) -> list[tuple]:
     """(real path, size, mtime, sha256) of every local file the call would upload."""
-    paths = []
+    paths = list(extra)
     for key in _FILE_LABELS:
         value = arguments.get(key)
         paths += value if isinstance(value, list) else [value]
@@ -2062,11 +2160,19 @@ def _file_state(arguments: dict) -> list[tuple]:
     return state
 
 
-def _send_summary(name: str, arguments: dict, due: list[dict] | None = None) -> list[str] | None:
+def _send_summary(
+    name: str, arguments: dict, due: list[dict] | None = None, pack: list | None = None,
+) -> list[str] | None:
     """What the human is asked to approve: the destination and every supplied argument, in full.
 
     None means the call cannot be shown honestly (no destination, or nothing to send)."""
     lines = [f"Tool: {name}"]
+    if name == "upload_sticker_pack":
+        if not arguments.get("path"):
+            return None
+        if pack is None:
+            pack = _sticker_pack_files(arguments["path"])
+        return lines + _sticker_pack_lines(arguments["path"], pack)
     if name == "run_scheduled_messages":
         if due is None:
             due = _store.get_pending_scheduled()
@@ -2192,25 +2298,39 @@ async def _confirm_send(
     otherwise the reason the call must not happen."""
     caps = ClientCapabilities(elicitation=ElicitationCapability(form=FormElicitationCapability()))
     session = getattr(ctx, "session", None)
-    if session is None or not session.check_client_capability(caps):
+    elicits = session is not None and session.check_client_capability(caps)
+    # the dialog is only for a client that cannot ask, never a second chance after one that did
+    if not elicits and (session is None or not _mac_dialog.available()):
         return (
             "SIGNAL_MCP_CONFIRM_SENDS is on, but this MCP client cannot ask you for approval "
             "(no elicitation support), so nothing was sent or changed."
         )
+    started = _mac_dialog.clock()
     try:
         # taken before the preview, compared after the answer
-        files = await asyncio.to_thread(_file_state, arguments)
-        lines = _send_summary(name, arguments, due)
+        pack, files = await asyncio.to_thread(_call_files, name, arguments)
+        lines = _send_summary(name, arguments, due, pack)
         if lines is None:
             return "This call cannot be summarised for approval, so nothing was sent or changed."
         question = "Approve this Signal action?\n" + "\n".join(lines)
-        if not session.can_send_request:
+        if not elicits:
+            if refusal := await _mac_dialog.ask(question):
+                return refusal
+        elif not session.can_send_request:
             return _confirm_by_retry(name, arguments, question, due, files, params)
-        result = await session.elicit_form(question, _APPROVAL_SCHEMA)
-        if not _approved(result):
+        elif not _approved(await session.elicit_form(question, _APPROVAL_SCHEMA)):
             return _NOT_APPROVED
-        unchanged = await asyncio.to_thread(_file_state, arguments) == files
-        return None if unchanged else _FILES_CHANGED
+        if await asyncio.to_thread(_call_files, name, arguments) != (pack, files):
+            return _FILES_CHANGED
+        # a client gives up on the call after about 60 s: past that, nobody expects it to happen
+        if not elicits and _mac_dialog.elapsed(started) > _mac_dialog.TOTAL_SECONDS:
+            return (
+                f"Checking files and approving took more than {_mac_dialog.TOTAL_SECONDS} seconds; "
+                "nothing was sent or changed."
+            )
+        return None
+    except _Unshowable as e:
+        return f"{e} Nothing was sent or changed."
     except Exception as e:  # client refused or broke the request: fail closed
         return f"Approval request failed ({e}); nothing was sent or changed."
 

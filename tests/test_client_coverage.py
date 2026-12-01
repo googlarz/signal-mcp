@@ -542,7 +542,7 @@ async def test_get_sticker_string_result(client):
 @pytest.mark.asyncio
 async def test_upload_sticker_pack_string_result(client, tmp_path):
     fake_path = tmp_path / "manifest.json"
-    fake_path.write_text("{}")
+    fake_path.write_text('{"stickers": []}')
     respx.post(DAEMON_URL).mock(return_value=httpx.Response(200, json=rpc_ok("https://signal.art/pack/abc")))
     result = await client.upload_sticker_pack(str(fake_path))
     assert result == "https://signal.art/pack/abc"
