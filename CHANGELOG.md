@@ -4,6 +4,21 @@ All notable changes to signal-mcp are documented here.
 
 ## [Unreleased]
 
+## [1.44.1] - 2026-12-01
+
+### Added
+
+- **Native macOS approval dialog for `SIGNAL_MCP_CONFIRM_SENDS`.** The Claude desktop app's Chat and Code tabs were both tested live and lack MCP elicitation, so every gated action was refused there. When the client cannot elicit, and only then, the server now asks on macOS with a system dialog (Cancel is set as the default; only the answer Approve is accepted; it gives up after 40 seconds and the whole approval is bounded to 55; one at a time). Anything else, including other platforms, still refuses. A question over 700 characters or about 28 screen lines, or padded with spaces or stacked marks, is refused. **Checked on one large display only** (not on a small laptop screen); keyboard focus may let Space activate a button, and an agent with screen control could click Approve.
+
+### Changed
+
+- **`upload_sticker_pack` now needs approval** under `SIGNAL_MCP_CONFIRM_SENDS`. The question shows the path, the files in the manifest's folder with the ones the manifest names marked as published (or the zip), and that the pack becomes publicly accessible; a listed file that changes after you were asked is refused. Broken links, links leading out of the folder and over 250 folder entries are refused.
+- Approval previews show tabs, invisible format characters, private-use characters and some other characters that show as nothing escaped (emoji sequences stay intact).
+
+### Security
+
+- **A sticker pack manifest could name files outside its folder** (for example with `../`), publishing files outside the allowed send folders. `upload_sticker_pack` now refuses a manifest naming a hidden, missing or outside file, a link, or a file spelled differently than in the folder, and requires a file named `manifest.json` or a `.zip`.
+
 ## [1.44.0] - 2026-11-30
 
 ### Added

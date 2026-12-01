@@ -335,7 +335,7 @@ async def test_control_and_direction_override_characters_are_shown_escaped(fake,
     await _run(mode, _answer("decline", asked=asked), arguments={"recipient": "+491", "message": message})
     (prompt,) = asked
     assert not any(ch in prompt for ch in "\x1b‮⁦\x08")
-    assert "a\\u001b[2Kb\\u202ec\\u2066d\\u0008e\tf 👩‍🚀" in prompt
+    assert "a\\u001b[2Kb\\u202ec\\u2066d\\u0008e\\u0009f 👩‍🚀" in prompt
     assert "Al\\u001b[1Aice\\u202e" in prompt
 
 

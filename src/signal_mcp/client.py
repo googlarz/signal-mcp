@@ -23,6 +23,7 @@ from .config import (
     DAEMON_URL,
     RECEIVE_LOCK_FILE,
     SIGNAL_CLI_ATTACHMENTS_DIR,
+    check_sticker_pack,
     clear_daemon_pid,
     detect_account,
     ensure_attachment_dir,
@@ -1660,8 +1661,8 @@ class SignalClient:
         Returns the signal.art URL for the published pack.
         """
         try:
-            resolved = str(validate_send_path(path))
-        except ValueError as e:
+            resolved = str(check_sticker_pack(path)[0])
+        except (OSError, ValueError) as e:
             raise SignalError(str(e)) from e
         result = await self._rpc("uploadStickerPack", {"path": resolved})
         if isinstance(result, dict):

@@ -1238,7 +1238,7 @@ async def test_tool_get_sticker_missing_params():
 @pytest.mark.asyncio
 async def test_tool_upload_sticker_pack(tmp_path):
     manifest = tmp_path / "manifest.json"
-    manifest.write_text("{}")
+    manifest.write_text('{"stickers": []}')
     respx.post(DAEMON_URL).mock(return_value=httpx.Response(200, json=rpc_ok({"url": "https://signal.art/x"})))
     result = await call_tool("upload_sticker_pack", {"path": str(manifest)})
     data = json.loads(result[0].text)

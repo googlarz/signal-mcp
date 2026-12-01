@@ -33,6 +33,7 @@ def isolate_live_service_state(monkeypatch, tmp_path_factory):
     import signal_mcp.client as _client
     import signal_mcp.config as _config
     import signal_mcp.desktop as _desktop
+    import signal_mcp.mac_dialog as _mac_dialog
 
     state = tmp_path_factory.mktemp("signal-mcp-state")
     monkeypatch.setattr(_config, "DAEMON_PID_FILE", state / "daemon.pid")
@@ -43,20 +44,26 @@ def isolate_live_service_state(monkeypatch, tmp_path_factory):
     monkeypatch.setattr(_config, "is_service_installed", lambda: False)
     monkeypatch.setattr(_client, "is_service_installed", lambda: False)
 
+    # no approval dialog on a developer's screen: behave like CI (not a Mac); dialog tests opt in
+    # with a fake process
+    monkeypatch.setattr(_mac_dialog, "PLATFORM", "linux")
+
     real_popen, real_exec = subprocess.Popen, asyncio.create_subprocess_exec
 
-    def _no_real_signal_cli(real):
+    def _no_real_programs(real):
         def guarded(*args, **kwargs):
             first = args[0] if args else None
             argv = first if isinstance(first, (list, tuple)) else args
-            if argv and str(argv[0]).endswith("signal-cli"):
-                # same outcome as a machine without signal-cli (CI); never start the real one
-                raise FileNotFoundError(2, "signal-cli is not available in tests", "signal-cli")
+            program = str(argv[0]) if argv else ""
+            # same outcome as a machine without the program (CI); never start the real one
+            for blocked in ("signal-cli", "osascript"):
+                if program.endswith(blocked):
+                    raise FileNotFoundError(2, f"{blocked} is not available in tests", blocked)
             return real(*args, **kwargs)
         return guarded
 
-    monkeypatch.setattr(subprocess, "Popen", _no_real_signal_cli(real_popen))
-    monkeypatch.setattr(asyncio, "create_subprocess_exec", _no_real_signal_cli(real_exec))
+    monkeypatch.setattr(subprocess, "Popen", _no_real_programs(real_popen))
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _no_real_programs(real_exec))
 
 
 async def call_tool(name: str, arguments: dict):
