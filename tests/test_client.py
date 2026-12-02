@@ -884,9 +884,10 @@ async def test_update_configuration(client):
 @respx.mock
 @pytest.mark.asyncio
 async def test_update_configuration_no_params(client):
-    """update_configuration with no args should not make any RPC call."""
+    """update_configuration with no args is an error, not a silent no-op, and makes no RPC call."""
     respx.post(DAEMON_URL).mock(return_value=httpx.Response(200, json=rpc_ok({})))
-    await client.update_configuration()
+    with pytest.raises(SignalError, match="Nothing to change"):
+        await client.update_configuration()
     assert len(respx.calls) == 0
 
 

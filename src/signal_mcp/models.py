@@ -210,3 +210,5 @@ class SendResult:
     success: bool
     error: str | None = None
     files: list = field(default_factory=list)  # {name, bytes} of each file that was sent
+    confirmed: bool = True  # False: signal-cli gave no timestamp, so `timestamp` is the local clock
+    warning: str | None = None  # the send worked, but something around it did not

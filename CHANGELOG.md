@@ -4,6 +4,24 @@ All notable changes to signal-mcp are documented here.
 
 ## [Unreleased]
 
+## [1.44.3] - 2026-12-02
+
+### Fixed
+
+Version 1.44.2 fixed one tool that said "sent" while sending less than was asked. A review found the same kind of problem elsewhere, so this release closes the rest. The rule now: a tool never reports success for less than was asked, and never reports failure for something that was sent.
+
+- **Unknown arguments now produce an error (behaviour change).** A tool used to ignore any argument it does not have, unless `SIGNAL_MCP_CONFIRM_SENDS` was on, so a message could go out without the attachments or mentions the assistant thought it had attached. Every tool now refuses such a call, names the unknown arguments and lists the accepted ones; nothing is sent. True/false options given as text (for example `"true"`) are refused the same way.
+- **`send_note_to_self` attachments.** They now get the same checks as `send_attachment`: a missing file or folder stops the send, repeats are sent once, a single path given as text is one file (it was split into letters), an empty path is refused, and the result lists the files sent (`files`: name and bytes). The tool also accepts the `quote_*` options its description already named.
+- **`schedule_message`** refuses both `recipient` and `group_id`, and a phone number that is not valid E.164, when you schedule, not days later when it fails. A job saved earlier with both targets now fails with a clear reason instead of going only to the group.
+- **A group message that reached only some members** is no longer reported as plain failure. The message is saved, and the error says who received it, who did not, and not to resend to those who received it. A scheduled job records the same text. If nobody received it, nothing changes.
+- **Signal accepted the send but returned no timestamp.** Previously a missing or empty reply made the tool fail, or invented a timestamp. Now the result is a success with `delivery_confirmed: false`, no timestamp, and a note to check the conversation before sending again. A scheduled job in that case counts as sent.
+- **A failure to save the message locally after a successful send** no longer turns the result into an error. The result carries a `warning` instead; the same goes for the stored text after `edit_message`.
+- **A connection that breaks mid-send** (read error, closed connection) now says the message may have been sent and to check before retrying, like a timeout does. It is not retried automatically.
+- **`recipient` and `group_id` together** are now refused by `react_to_message`, `edit_message`, `pin_message`, `unpin_message`, `create_poll`, `vote_poll`, `terminate_poll`, `set_expiration_timer` (it used to let `group_id` win) and `schedule_message`. Before, the recipient was dropped without a word.
+- **Options that only work together** are refused instead of dropped: `quote_timestamp` or any other `quote_*` option without `quote_author` and `quote_timestamp`; `preview_title`, `preview_description` or `preview_image` without `preview_url`; `story_author` without `story_timestamp` and the reverse; `end_session` together with a message or other options. `attachment_dimensions` and `attachment_blurhash` must have one entry per file (after repeats are removed).
+- **`send_story`** checks that the file exists and is a file, refuses an empty `group_id` (it posted to My Story), and lists the file sent. Phone numbers and usernames with a trailing line break no longer pass the format check.
+- **Calls that would change nothing are an error:** `update_profile`, `update_configuration` and `update_group` with nothing to change. `create_poll` needs a question and at least two different, non-empty options and echoes them in the result. Member and admin lists in `create_group` and `update_group` must be lists of non-empty texts, and the same person cannot be in both the add and the remove list. `edit_message` needs text.
+
 ## [1.44.2] - 2026-12-02
 
 ### Fixed

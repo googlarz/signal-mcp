@@ -226,7 +226,7 @@ async def test_confirm_off_never_shows_a_dialog(fake, dialog, monkeypatch):
 
 async def test_undeclared_arguments_are_refused_before_the_dialog(fake, dialog):
     result = await _run(arguments=SEND | {"Text": "forged"})
-    assert result.is_error and "Unknown argument" in result.content[0].text
+    assert result.is_error and "unknown argument" in result.content[0].text
     assert dialog.calls == []
 
 

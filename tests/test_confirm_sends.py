@@ -9,6 +9,7 @@ from mcp.types import CallToolRequestParams
 import signal_mcp.client as client_mod
 import signal_mcp.server as server
 import signal_mcp.store as store
+from signal_mcp.models import SendResult
 from signal_mcp.server import _CONFIRM_TOOLS, TOOLS, _confirm_send, _send_summary
 
 
@@ -206,7 +207,7 @@ def test_story_without_group_goes_to_my_story(tmp_path):
 
 async def test_approved_story_without_group_is_posted(monkeypatch, fake_client, tmp_path):
     monkeypatch.setattr(server, "_CONFIRM_SENDS", True)
-    send = AsyncMock(return_value=SimpleNamespace(timestamp=1))
+    send = AsyncMock(return_value=SendResult(timestamp=1, recipient="my_story", success=True))
     monkeypatch.setattr(fake_client, "send_story", send)
     out = await _call(_ctx(content={"approve": True}), "send_story", {"path": str(tmp_path / "a.jpg")})
     assert not out.is_error
@@ -289,13 +290,13 @@ async def test_confirm_off_runs_scheduled_without_ids(monkeypatch, fake_client):
     fake_client.process_scheduled_messages.assert_awaited_once_with()
 
 
-_JOB = {"recipient": "+49", "message": "happy birthday\nfrom me", "send_at": "2999-01-01T09:00:00"}
+_JOB = {"recipient": "+4915112345678", "message": "happy birthday\nfrom me", "send_at": "2999-01-01T09:00:00"}
 
 
 def test_scheduling_needs_approval_and_shows_when_and_that_it_goes_out_later():
     assert "schedule_message" in _CONFIRM_TOOLS
     out = _preview("schedule_message", _JOB)
-    assert "To: recipient: +49" in out and "happy birthday\n    from me" in out
+    assert "To: recipient: +4915112345678" in out and "happy birthday\n    from me" in out
     assert "2999-01-01T09:00:00" in out
     assert "sent automatically" in out and "without asking again" in out
 
