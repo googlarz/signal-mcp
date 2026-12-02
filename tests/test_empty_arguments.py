@@ -192,3 +192,26 @@ async def test_receive_refuses_negative_fractional_and_boolean(name, key, value)
         out = await run(name, {key: value})
         assert not route.called
     assert out.startswith(f"Error: {key} must be"), out
+
+
+@pytest.mark.parametrize("days", [True, False, 0, "0", -1, "-1", 1.5, 0.5, "1.5"])
+async def test_prune_needs_a_whole_number_of_days(days):
+    _store_an_old_message()
+    out = await run("prune_store", {"days": days})
+    assert out.startswith("Error: days must be a ") and "nothing was" in out, out
+    assert len(stored_rows()) == 1
+
+
+@pytest.mark.parametrize("days", [2, 2.0, "2"])
+async def test_prune_accepts_whole_days(days):
+    _store_an_old_message()
+    out = await run("prune_store", {"days": days})
+    assert json.loads(out) == {"deleted": 1, "older_than_days": 2}
+
+
+@pytest.mark.parametrize("confirm", ["true", "false", "", 1, 0, False, None, []])
+async def test_clear_local_store_needs_a_real_true(confirm):
+    _store_an_old_message()
+    out = await run("clear_local_store", {"confirm": confirm})
+    assert out.startswith("Error:"), out
+    assert len(stored_rows()) == 1

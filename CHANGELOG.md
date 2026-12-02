@@ -7,7 +7,7 @@ All notable changes to signal-mcp are documented here.
 ### Fixed
 
 - **`send_read_receipt` with bad `timestamps`** (empty text, `[""]`, `["abc"]`, `[]`, zero or negative) reported "read receipt sent" and passed the value to signal-cli. It now needs a non-empty list of positive whole numbers; `vote_poll` `votes` needs a non-empty list of whole numbers from 0. Numbers given as text are converted. Otherwise nothing is sent.
-- **`prune_store` refuses a blank `days`** instead of deleting with the default of 180. Leaving `days` out keeps the default.
+- **`prune_store` refuses a blank `days`** instead of deleting with the default of 180. Leaving `days` out keeps the default. `days` must be a whole number of at least 1: `true` was treated as 1 day and `1.5` as 1, deleting far more than asked.
 - **`receive_messages` and `receive_direct`** refuse a negative, fractional or true/false `timeout` or `max_messages`. A list or object given for any number is refused with an error naming the argument.
 - **Empty text for a number counts as not given.** `limit: ""`, `offset: ""`, `timeout: ""` and the like now use the default, as `null` does, instead of failing with "Unexpected error: invalid literal for int()". A required number given as `""` is reported as missing (also `job_id` in `cancel_scheduled_message`). Text arguments are not affected.
 - **Numbers given as text** (`"5"`) are converted before use, so signal-cli gets a number too (`max_messages` was passed on as text). Text that is not a number is refused with an error naming the argument.

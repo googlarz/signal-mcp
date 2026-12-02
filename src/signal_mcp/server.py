@@ -2310,8 +2310,11 @@ def _bad_arguments(name: str, arguments: dict) -> str | None:
 
 # Deleting tools: a blank number must not quietly become the default
 _NO_BLANK_NUMBERS = {"prune_store"}
-# Tools whose numbers (all optional: seconds to wait, messages to take) are whole and never negative
-_COUNTS_ONLY = {"receive_messages", "receive_direct"}
+# Tools whose numbers (seconds to wait, messages to take, days to keep) must be whole: the smallest
+# value each accepts, and what did not happen otherwise
+_WHOLE_NUMBERS = {
+    "receive_messages": (0, "received"), "receive_direct": (0, "received"), "prune_store": (1, "deleted"),
+}
 # Arrays of integers, with the smallest value each accepts (poll options count from 0)
 _INTEGER_LISTS = {"timestamps": 1, "votes": 0}
 
@@ -2360,10 +2363,11 @@ def _given_arguments(name: str, arguments: dict) -> dict:
                     value = int(value) if kind == "integer" else float(value)
                 except ValueError:
                     raise invalid from None
-            if name in _COUNTS_ONLY:
+            if name in _WHOLE_NUMBERS:
+                smallest, done = _WHOLE_NUMBERS[name]
                 value = _whole(value)
-                if value is None or value < 0:
-                    raise ValueError(f"{key} must be a whole number, 0 or higher; nothing was received.")
+                if value is None or value < smallest:
+                    raise ValueError(f"{key} must be a whole number, {smallest} or higher; nothing was {done}.")
         given[key] = value
     return given
 
@@ -3219,9 +3223,7 @@ async def call_tool(
             return _ok({"format": fmt, "data": _trim_export(fmt, data, limit)})
 
         elif name == "prune_store":
-            days = int(arguments.get("days", 180))
-            if days <= 0:
-                return _err("days must be a positive integer")
+            days = arguments.get("days", 180)  # already a whole number >= 1: _given_arguments
             count = await asyncio.to_thread(_store.prune_old_messages, days)
             return _ok({"deleted": count, "older_than_days": days})
 
