@@ -189,6 +189,7 @@ def _watch_client(**overrides):
     client.__aexit__ = AsyncMock(return_value=False)
     client._daemon_alive = AsyncMock(return_value=True)
     client.process_scheduled_messages = AsyncMock(return_value=[])
+    client.settle_scheduled_claims = SignalClient(account="+10000000000").settle_scheduled_claims  # the real sweep
     for key, value in overrides.items():
         setattr(client, key, value)
     return client

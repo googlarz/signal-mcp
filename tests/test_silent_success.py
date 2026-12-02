@@ -905,3 +905,67 @@ async def test_malformed_quote_mentions_are_refused():
         "quote_mentions": [{"start": 0, "author": DM}],
     })
     assert not route.called and "length" in text
+
+
+# ── third review ─────────────────────────────────────────────────────────────
+
+async def _tick(scheduler):
+    scheduler._next_run = 0.0
+    await scheduler.tick()
+
+
+@pytest.fixture
+def watch(reset_client, monkeypatch):
+    from signal_mcp.cli import _WatchScheduler
+
+    async def alive():
+        return True
+
+    monkeypatch.setattr(reset_client, "_daemon_alive", alive)
+    return _WatchScheduler(reset_client, quiet=False)
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_watch_sweep_does_not_fail_a_delivered_job_that_could_not_be_marked(watch, monkeypatch):
+    route = respx.post(DAEMON_URL).mock(return_value=reply({"timestamp": 5}))
+    job = _store_mod.add_scheduled_message("one", datetime.now() - timedelta(minutes=1), recipient=DM)
+    _break_mark(monkeypatch, job)
+    await _tick(watch)  # sent; marking fails
+    _age_claims()  # 16 minutes later, nothing else is due
+    await _tick(watch)
+    assert _job_status(job) == "sending" and route.call_count == 1
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_watch_marks_the_job_sent_once_the_database_recovers_even_if_nothing_is_due(watch, monkeypatch):
+    route = respx.post(DAEMON_URL).mock(return_value=reply({"timestamp": 5}))
+    job = _store_mod.add_scheduled_message("one", datetime.now() - timedelta(minutes=1), recipient=DM)
+    real = _break_mark(monkeypatch, job)
+    await _tick(watch)
+    monkeypatch.setattr(_store_mod, "mark_scheduled_sent", real)
+    _age_claims()
+    await _tick(watch)
+    assert _job_status(job) == "sent" and route.call_count == 1
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_a_job_marked_fine_gets_no_warning_because_an_older_one_is_unmarked(monkeypatch, reset_client):
+    respx.post(DAEMON_URL).mock(return_value=reply({"timestamp": 5}))
+    first = _store_mod.add_scheduled_message("one", datetime.now() - timedelta(minutes=2), recipient=DM)
+    _break_mark(monkeypatch, first)
+    await reset_client.process_scheduled_messages()
+    second = _store_mod.add_scheduled_message("two", datetime.now() - timedelta(minutes=1), recipient=DM)
+    results = await reset_client.process_scheduled_messages()
+    assert [r["id"] for r in results] == [second] and "warning" not in results[0]
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_watch_log_says_when_delivery_is_not_confirmed(watch, capsys):
+    respx.post(DAEMON_URL).mock(return_value=reply(None))
+    _store_mod.add_scheduled_message("one", datetime.now() - timedelta(minutes=1), recipient=DM)
+    await _tick(watch)
+    assert "not confirmed" in capsys.readouterr().err

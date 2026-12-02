@@ -1086,3 +1086,12 @@ def test_send_reports_an_unconfirmed_send_and_the_warning(runner):
     assert result.exit_code == 0
     assert "not confirmed" in result.output and "could not be saved" in result.output
     assert "timestamp: 1" not in result.output
+
+
+def test_edit_shows_the_warning_when_only_the_local_copy_failed(runner):
+    warning = "The edit was sent, but it could not be saved in the local store (x)."
+    client = _mock_client(edit_message=AsyncMock(return_value=warning))
+    with patch("signal_mcp.cli.SignalClient", return_value=client):
+        result = runner.invoke(cli, ["edit", "+19999999999", "1700000000000", "new text"])
+    assert result.exit_code == 0, result.output
+    assert "Message edited." in result.output and warning in result.output

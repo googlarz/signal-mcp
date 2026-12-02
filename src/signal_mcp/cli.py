@@ -68,7 +68,7 @@ class _WatchScheduler:
             self._log(f"scheduled send error: {e}")
 
     async def _send_due(self) -> None:
-        for job in await asyncio.to_thread(_store.fail_stale_scheduled_claims):
+        for job in await self._client.settle_scheduled_claims():
             self._log(f"scheduled message id={job['id']} failed: {job['error']}")
         if not await asyncio.to_thread(_store.get_pending_scheduled):
             self._notice = None
@@ -84,7 +84,9 @@ class _WatchScheduler:
         self._notice = None
         for r in await self._client.process_scheduled_messages():
             if r["status"] == "sent":
-                self._log(f"sent scheduled message id={r['id']}" + (f" ({r['warning']})" if r.get("warning") else ""))
+                note = " (delivery not confirmed)" if r.get("delivery_confirmed") is False else ""
+                self._log(f"sent scheduled message id={r['id']}{note}"
+                          + (f" ({r['warning']})" if r.get("warning") else ""))
             else:
                 self._log(f"scheduled message id={r['id']} failed: {r['error']}")
 
@@ -468,10 +470,12 @@ def edit(recipient: str, timestamp: int, message: str):
         async with SignalClient() as client:
             await client.ensure_daemon()
             if _E164_RE.match(recipient):
-                await client.edit_message(timestamp, message, recipient=recipient)
+                warning = await client.edit_message(timestamp, message, recipient=recipient)
             else:
-                await client.edit_message(timestamp, message, group_id=recipient)
+                warning = await client.edit_message(timestamp, message, group_id=recipient)
             click.echo("Message edited.")
+            if warning:
+                click.echo(f"Warning: {warning}", err=True)
     try:
         run(_run())
     except SignalError as e:
