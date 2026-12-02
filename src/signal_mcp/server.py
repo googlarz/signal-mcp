@@ -2308,6 +2308,28 @@ def _bad_arguments(name: str, arguments: dict) -> str | None:
     return None
 
 
+def _given_arguments(name: str, arguments: dict) -> dict:
+    """The arguments that were really given, numbers as numbers. null never counts, and neither does
+    empty text for a number (in a text argument it can be meant). Raises ValueError, naming the
+    argument, for text that is not a number."""
+    declared = next(t for t in TOOLS if t.name == name).input_schema.get("properties", {})
+    given = {}
+    for key, value in arguments.items():
+        if value is None:
+            continue
+        kind = declared[key].get("type")
+        if kind in ("integer", "number") and isinstance(value, str):
+            if not value.strip():
+                continue
+            try:
+                value = int(value) if kind == "integer" else float(value)
+            except ValueError:
+                wanted = "a whole number" if kind == "integer" else "a number"
+                raise ValueError(f"{key} must be {wanted}; nothing was sent or changed.") from None
+        given[key] = value
+    return given
+
+
 def _group_kwargs(arguments: dict) -> dict:
     """update_group's arguments as the client names them."""
     return dict(
@@ -2496,7 +2518,10 @@ async def call_tool(
     if problem := _bad_arguments(name, arguments):
         return _err(problem)
     # null means "not given": it must neither switch a default off nor pass for a value
-    arguments = {key: value for key, value in arguments.items() if value is not None}
+    try:
+        arguments = _given_arguments(name, arguments)
+    except ValueError as e:
+        return _err(str(e))
 
     client = get_client()  # noqa: F841 — used throughout the giant match below
 
@@ -2551,6 +2576,7 @@ async def call_tool(
             "finish_change_number":           ["number", "verification_code"],
             "submit_rate_limit_challenge":    ["challenge", "captcha"],
             "schedule_message":               ["message", "send_at"],
+            "cancel_scheduled_message":       ["job_id"],
         }
     if name in _REQUIRED:
         err = _require(arguments, *_REQUIRED[name])

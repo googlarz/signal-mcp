@@ -17,6 +17,7 @@ DB_PATH = Path.home() / ".local" / "share" / "signal-mcp" / "messages.db"
 
 _initialized_paths: set[str] = set()  # paths already schema-initialized
 _thread_local = threading.local()  # per-thread connection cache
+_init_lock = threading.Lock()  # a new database must be set up by one thread at a time
 
 
 def _connect() -> sqlite3.Connection:
@@ -54,7 +55,13 @@ def _db():
 
 
 def init_db() -> None:
-    global _initialized_paths
+    if str(DB_PATH) in _initialized_paths:
+        return
+    with _init_lock:
+        _create_schema()
+
+
+def _create_schema() -> None:
     db_key = str(DB_PATH)
     if db_key in _initialized_paths:
         return
