@@ -168,6 +168,18 @@ def _ok(data) -> CallToolResult:
     return CallToolResult(content=[TextContent(type="text", text=json.dumps(data, indent=2, default=str))])
 
 
+def _attachment_args(arguments: dict) -> list[str]:
+    """Every file named in path and paths. Both may be given; neither is ever dropped."""
+    found = []
+    if arguments.get("path"):
+        found.append(arguments["path"])
+    paths = arguments.get("paths") or []
+    found.extend([paths] if isinstance(paths, str) else paths)
+    if not all(isinstance(item, str) for item in found):
+        raise ValueError("path must be a text and paths a list of texts")
+    return found
+
+
 def _err(msg: str) -> CallToolResult:
     return CallToolResult(content=[TextContent(type="text", text=f"Error: {msg}")], is_error=True)
 
@@ -560,7 +572,8 @@ TOOLS = [
             'Send one or more files (photos, videos, documents, audio) to one Signal contact in a single message. Use '
             'send_group_attachment for groups, send_message for text only, send_sticker for stickers. Address by '
             'recipient (E.164) or username (alice.42 or username link) — exactly one. path: a single file; paths: several'
-            ' files sent together (one of the two is required). Files must lie inside the allowed send folders (default: '
+            ' files sent together (one of the two is required; if both are given, all are sent). The result lists the files'
+            ' that were sent (\"files\": name and bytes): check it matches what you were asked to send before saying it was sent. Files must lie inside the allowed send folders (default: '
             'the signal-mcp attachments folder, ~/Downloads, ~/Desktop, ~/Documents; override with SIGNAL_MCP_SEND_ROOTS)'
             ' and not be hidden, else an error is returned. caption: text shown with the files (default empty); '
             'view_once=true lets the recipient open media only once; voice_note=true marks audio as a voice note. attachment_dimensions (WIDTHxHEIGHT per file, in order) and attachment_blurhash (BlurHash per file, in order) give clients a size and a preview before download; an empty string skips a file. '
@@ -593,7 +606,7 @@ TOOLS = [
         description=(
             'Send one or more files (photos, videos, documents, audio) to a Signal group in a single message. Use '
             'send_attachment for a single contact, send_group_message for text only. group_id comes from list_groups. '
-            'path: a single file; paths: several files sent together (one of the two is required). Files must lie inside '
+            'path: a single file; paths: several files sent together (one of the two is required); if both are given, all are sent). The result lists the files that were sent (\"files\": name and bytes): check it matches what you were asked to send before saying it was sent. Files must lie inside '
             'the allowed send folders (default: the signal-mcp attachments folder, ~/Downloads, ~/Desktop, ~/Documents; '
             'override with SIGNAL_MCP_SEND_ROOTS) and not be hidden, else an error is returned. caption: text shown with '
             'the files (default empty); view_once=true lets each member open media only once; voice_note=true marks audio'
@@ -2611,7 +2624,10 @@ async def call_tool(
             return _ok(_messages(client, messages))
 
         elif name == "send_attachment":
-            path_arg = arguments.get("paths") or arguments.get("path")
+            try:
+                path_arg = _attachment_args(arguments)
+            except ValueError as e:
+                return _err(str(e))
             if not path_arg:
                 return _err("Either path or paths is required")
             result = await client.send_attachment(
@@ -2622,10 +2638,13 @@ async def call_tool(
                 username=arguments.get("username"),
                 **_send_options(arguments),
             )
-            return _ok({"status": "sent", "timestamp": result.timestamp})
+            return _ok({"status": "sent", "timestamp": result.timestamp, "files": result.files})
 
         elif name == "send_group_attachment":
-            path_arg = arguments.get("paths") or arguments.get("path")
+            try:
+                path_arg = _attachment_args(arguments)
+            except ValueError as e:
+                return _err(str(e))
             if not path_arg:
                 return _err("Either path or paths is required")
             result = await client.send_group_attachment(
@@ -2635,7 +2654,7 @@ async def call_tool(
                 view_once=arguments.get("view_once", False),
                 **_send_options(arguments),
             )
-            return _ok({"status": "sent", "timestamp": result.timestamp})
+            return _ok({"status": "sent", "timestamp": result.timestamp, "files": result.files})
 
         elif name == "react_to_message":
             await client.react_to_message(

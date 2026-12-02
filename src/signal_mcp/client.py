@@ -93,6 +93,29 @@ def _checked_send_path(path: str) -> str:
         raise SignalError(str(e)) from e
 
 
+def _attachment_files(path: str | list[str]) -> list[tuple[str, int]]:
+    """(checked path, size in bytes) of every file to send, in order and without repeats.
+
+    A missing file is an error before anything is sent: signal-cli would otherwise drop it silently."""
+    files: dict[str, int] = {}
+    for item in [path] if isinstance(path, str) else path:
+        checked = _checked_send_path(item)
+        try:
+            size = os.stat(checked).st_size
+        except OSError:
+            raise SignalError(f"File not found, nothing was sent: {item}") from None
+        if not os.path.isfile(checked):
+            raise SignalError(f"Not a file, nothing was sent: {item}")
+        files[checked] = size
+    if not files:
+        raise SignalError("No file to send.")
+    return list(files.items())
+
+
+def _file_report(files: list[tuple[str, int]]) -> list[dict]:
+    return [{"name": os.path.basename(name), "bytes": size} for name, size in files]
+
+
 def _mention_strings(mentions: list[dict]) -> list[str]:
     # signal-cli's mention parser only accepts "start:length:author" strings
     # (it calls Pattern.matcher() on each element) — a JSON object throws
@@ -714,8 +737,8 @@ class SignalClient:
         target = _direct_target(recipient, username)
         dest = recipient or username
         await self._rate_limiter.acquire()
-        paths = [path] if isinstance(path, str) else path
-        params: dict = {**target, "attachment": [_checked_send_path(p) for p in paths]}
+        files = _attachment_files(path)
+        params: dict = {**target, "attachment": [name for name, _ in files]}
         if caption:
             params["message"] = caption
         if view_once:
@@ -729,8 +752,9 @@ class SignalClient:
             recipient=dest,
             body=caption,
             timestamp=datetime.fromtimestamp(ts / 1000),
+            extras={"files": [os.path.basename(name) for name, _ in files]},
         ))
-        return SendResult(timestamp=ts, recipient=dest, success=True)
+        return SendResult(timestamp=ts, recipient=dest, success=True, files=_file_report(files))
 
     async def send_group_attachment(
         self,
@@ -741,8 +765,8 @@ class SignalClient:
         **options,
     ) -> SendResult:
         await self._rate_limiter.acquire()
-        paths = [path] if isinstance(path, str) else path
-        params: dict = {"groupId": group_id, "attachment": [_checked_send_path(p) for p in paths]}
+        files = _attachment_files(path)
+        params: dict = {"groupId": group_id, "attachment": [name for name, _ in files]}
         if caption:
             params["message"] = caption
         if view_once:
@@ -757,8 +781,9 @@ class SignalClient:
             timestamp=datetime.fromtimestamp(ts / 1000),
             group_id=group_id,
             is_read=True,  # sent by us, already "read"
+            extras={"files": [os.path.basename(name) for name, _ in files]},
         ))
-        return SendResult(timestamp=ts, recipient=group_id, success=True)
+        return SendResult(timestamp=ts, recipient=group_id, success=True, files=_file_report(files))
 
     async def send_story(
         self, path: str, group_id: str | None = None, allow_replies: bool = True

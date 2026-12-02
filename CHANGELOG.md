@@ -4,6 +4,12 @@ All notable changes to signal-mcp are documented here.
 
 ## [Unreleased]
 
+## [1.44.2] - 2026-12-02
+
+### Fixed
+
+- **Sending two files could deliver only one while reporting success.** `send_attachment` and `send_group_attachment` took `paths` and silently ignored `path` when both were given, and the result said only "sent". Now every file named in `path` and `paths` is sent (repeats are sent once), a missing file or folder stops the send before anything goes out, and the result lists each file that was sent (`files`: name and bytes). The names are also saved with the stored message, so a later check can see what left. The tool descriptions tell the assistant to compare that list with the request before saying it was sent.
+
 ## [1.44.1] - 2026-12-01
 
 ### Added
