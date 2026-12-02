@@ -2334,6 +2334,14 @@ class SignalClient:
                     break
         return not self._sent_unmarked
 
+    async def settle_scheduled_claims(self) -> list[dict]:
+        """Write down scheduled jobs that went out but are not yet marked sent, then fail the claims of
+        dead senders. The sweep skips the jobs this process knows were sent. Returns the swept jobs.
+
+        Every path that sweeps (the run, the watch service) goes through here, even when nothing is due."""
+        await self._mark_unmarked_sent()
+        return await asyncio.to_thread(_store.fail_stale_scheduled_claims, self._sent_unmarked)
+
     async def process_scheduled_messages(self, ids: list[int] | None = None) -> list[dict]:
         """Send any scheduled messages that are due now. Returns list of results.
 
@@ -2344,8 +2352,7 @@ class SignalClient:
         from datetime import datetime as _dt
         from . import store as _store
 
-        await self._mark_unmarked_sent()
-        stale = await asyncio.to_thread(_store.fail_stale_scheduled_claims, self._sent_unmarked)
+        stale = await self.settle_scheduled_claims()
         due = await asyncio.to_thread(_store.get_pending_scheduled, now=_dt.now())
         results = []
         if ids is None:
@@ -2382,7 +2389,8 @@ class SignalClient:
             entry = {"id": job["id"], "status": "sent"} | (
                 {"timestamp": result.timestamp} if result.confirmed else {"delivery_confirmed": False})
             self._sent_unmarked.add(job["id"])  # until the record is written, the sweep must not fail it
-            if not await self._mark_unmarked_sent():
+            await self._mark_unmarked_sent()
+            if job["id"] in self._sent_unmarked:
                 entry["warning"] = ("Sent, but the job could not be marked as sent in the local store; "
                                     "it will not be sent again.")
             results.append(entry)

@@ -87,3 +87,37 @@ def test_a_discarded_argument_is_still_refused():
     tool = next(t for t in server.TOOLS if t.name == "get_unread")
     assert "offset" not in tool.input_schema["properties"]
     assert "unknown argument" in server._bad_arguments("get_unread", {"offset": 5})
+
+
+_QUOTE = {"quote_author", "quote_timestamp", "quote_message", "quote_mentions", "quote_text_styles",
+          "quote_attachments"}
+_PREVIEW = {"preview_url", "preview_title", "preview_description", "preview_image"}
+_STORY = {"story_author", "story_timestamp"}
+_DELIVERY = {"no_urgent", "notify_self"}
+_FILES = {"voice_note", "attachment_dimensions", "attachment_blurhash"}
+
+# The send options each tool is meant to accept, spelled out so that dropping one from a schema fails.
+_EXPECTED_OPTIONS = {
+    "send_message": _QUOTE | _PREVIEW | _STORY | _DELIVERY,
+    "send_group_message": _QUOTE | _PREVIEW | _STORY | _DELIVERY,
+    "send_note_to_self": _QUOTE | _PREVIEW | _DELIVERY | _FILES,
+    "send_attachment": _QUOTE | _PREVIEW | _STORY | _DELIVERY | _FILES,
+    "send_group_attachment": _QUOTE | _PREVIEW | _STORY | _DELIVERY | _FILES,
+}
+
+
+@pytest.mark.parametrize("name", sorted(_EXPECTED_OPTIONS))
+def test_each_send_tool_declares_exactly_its_expected_options(name):
+    tool = next(t for t in server.TOOLS if t.name == name)
+    declared = set(tool.input_schema["properties"]) & set(server._SEND_OPTION_KEYS)
+    assert declared == _EXPECTED_OPTIONS[name]
+
+
+@pytest.mark.parametrize("name", sorted(_EXPECTED_OPTIONS))
+def test_each_send_tool_honors_exactly_its_expected_options(name):
+    given = {key: 1 for key in server._SEND_OPTION_KEYS}
+    assert set(server._send_options(given, name)) == _EXPECTED_OPTIONS[name]
+
+
+def test_every_send_option_belongs_to_some_tool_in_the_table():
+    assert set(server._SEND_OPTION_KEYS) == set().union(*_EXPECTED_OPTIONS.values())
