@@ -2308,24 +2308,62 @@ def _bad_arguments(name: str, arguments: dict) -> str | None:
     return None
 
 
+# Deleting tools: a blank number must not quietly become the default
+_NO_BLANK_NUMBERS = {"prune_store"}
+# Tools whose numbers (all optional: seconds to wait, messages to take) are whole and never negative
+_COUNTS_ONLY = {"receive_messages", "receive_direct"}
+# Arrays of integers, with the smallest value each accepts (poll options count from 0)
+_INTEGER_LISTS = {"timestamps": 1, "votes": 0}
+
+
+def _whole(value) -> int | None:
+    """value as an integer if it states one exactly (5, 5.0, "5"), else None. True is not 1."""
+    if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _whole_list(key: str, value, smallest: int) -> list[int]:
+    numbers = [_whole(item) for item in value] if isinstance(value, list) else []
+    if not numbers or any(n is None or n < smallest for n in numbers):
+        wanted = "positive whole numbers" if smallest else "whole numbers, 0 or higher"
+        raise ValueError(f"{key} must be a non-empty list of {wanted}; nothing was sent or changed.")
+    return numbers
+
+
 def _given_arguments(name: str, arguments: dict) -> dict:
     """The arguments that were really given, numbers as numbers. null never counts, and neither does
-    empty text for a number (in a text argument it can be meant). Raises ValueError, naming the
-    argument, for text that is not a number."""
+    empty text for a number (in a text argument it can be meant), except on a deleting tool. Raises
+    ValueError, naming the argument, for anything that is not the number or list of numbers asked for."""
     declared = next(t for t in TOOLS if t.name == name).input_schema.get("properties", {})
     given = {}
     for key, value in arguments.items():
         if value is None:
             continue
         kind = declared[key].get("type")
-        if kind in ("integer", "number") and isinstance(value, str):
-            if not value.strip():
-                continue
-            try:
-                value = int(value) if kind == "integer" else float(value)
-            except ValueError:
-                wanted = "a whole number" if kind == "integer" else "a number"
-                raise ValueError(f"{key} must be {wanted}; nothing was sent or changed.") from None
+        if kind == "array" and key in _INTEGER_LISTS:
+            value = _whole_list(key, value, _INTEGER_LISTS[key])
+        elif kind in ("integer", "number"):
+            wanted = "a whole number" if kind == "integer" else "a number"
+            invalid = ValueError(f"{key} must be {wanted}; nothing was sent or changed.")
+            if isinstance(value, (list, dict)):
+                raise invalid
+            if isinstance(value, str):
+                if not value.strip():
+                    if name in _NO_BLANK_NUMBERS:
+                        raise ValueError(f"{key} is blank; give a number or leave it out. Nothing was deleted.")
+                    continue
+                try:
+                    value = int(value) if kind == "integer" else float(value)
+                except ValueError:
+                    raise invalid from None
+            if name in _COUNTS_ONLY:
+                value = _whole(value)
+                if value is None or value < 0:
+                    raise ValueError(f"{key} must be a whole number, 0 or higher; nothing was received.")
         given[key] = value
     return given
 
