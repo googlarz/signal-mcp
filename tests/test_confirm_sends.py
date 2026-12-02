@@ -85,7 +85,7 @@ async def test_client_without_elicitation_is_refused_not_skipped():
 async def test_call_tool_refuses_before_sending(monkeypatch):
     from tests.conftest import call_tool
     monkeypatch.setattr(server, "_CONFIRM_SENDS", True)
-    out = await call_tool("send_message", {"recipient": "+491", "message": "hi"})
+    out = await call_tool("send_message", {"recipient": "+4915100000001", "message": "hi"})
     assert "nothing was sent" in out[0].text
 
 
@@ -98,7 +98,7 @@ def test_edits_and_polls_need_approval():
 
 
 @pytest.mark.parametrize("name,arguments", [
-    ("edit_message", {"recipient": "+491", "target_timestamp": 5, "message": "new"}),
+    ("edit_message", {"recipient": "+4915100000001", "target_timestamp": 5, "message": "new"}),
     ("create_poll", {"group_id": "g1", "question": "Q?", "options": ["a", "b"]}),
 ])
 async def test_declined_edit_and_poll_never_reach_the_client(monkeypatch, fake_client, name, arguments):
@@ -115,13 +115,13 @@ async def test_declined_edit_and_poll_never_reach_the_client(monkeypatch, fake_c
 async def test_invalid_call_is_rejected_without_asking(monkeypatch, fake_client):
     monkeypatch.setattr(server, "_CONFIRM_SENDS", True)
     ctx = _ctx(content={"approve": True})
-    out = await _call(ctx, "edit_message", {"recipient": "+491", "message": "new"})
+    out = await _call(ctx, "edit_message", {"recipient": "+4915100000001", "message": "new"})
     assert "target_timestamp" in out.content[0].text
     ctx.session.elicit_form.assert_not_awaited()
 
 
 def test_edit_preview_shows_destination_target_and_new_text():
-    out = _preview("edit_message", {"recipient": "+491", "target_timestamp": 1700, "message": "new\ntext"})
+    out = _preview("edit_message", {"recipient": "+4915100000001", "target_timestamp": 1700, "message": "new\ntext"})
     assert "recipient: +491" in out and "1700" in out and "new\n    text" in out
     assert _send_summary("edit_message", {"target_timestamp": 1, "message": "x"}) is None
 
@@ -209,6 +209,7 @@ async def test_approved_story_without_group_is_posted(monkeypatch, fake_client, 
     monkeypatch.setattr(server, "_CONFIRM_SENDS", True)
     send = AsyncMock(return_value=SendResult(timestamp=1, recipient="my_story", success=True))
     monkeypatch.setattr(fake_client, "send_story", send)
+    (tmp_path / "a.jpg").write_bytes(b"jpg")
     out = await _call(_ctx(content={"approve": True}), "send_story", {"path": str(tmp_path / "a.jpg")})
     assert not out.is_error
     send.assert_awaited_once()
@@ -330,12 +331,12 @@ def test_content_reaching_tools_are_gated():
 
 
 def test_create_group_preview_shows_name_members_description_and_avatar(monkeypatch, tmp_path):
-    monkeypatch.setattr(client_mod, "_contact_cache", {"+491": "Alice"})
+    monkeypatch.setattr(client_mod, "_contact_cache", {"+4915100000001": "Alice"})
     avatar = tmp_path / "av.png"
     avatar.write_bytes(b"1234567")
-    out = _preview("create_group", {"name": "Club", "members": ["+491", "+492"],
+    out = _preview("create_group", {"name": "Club", "members": ["+4915100000001", "+492"],
                                     "description": "d" * 600, "avatar": str(avatar)})
-    assert "Club" in out and "+491 (Alice)" in out and "+492" in out and "d" * 600 in out
+    assert "Club" in out and "+4915100000001 (Alice)" in out and "+492" in out and "d" * 600 in out
     assert str(avatar.resolve()) in out and "7 bytes" in out
 
 
@@ -401,7 +402,7 @@ async def test_single_emoji_reactions_are_accepted(monkeypatch, fake_client, emo
 @pytest.mark.parametrize("emoji", [
     "", "a", "1", "#", "ok", "👍👍", "👍 yes", "yes👍", "👍\n", "🇩🇪🇫🇷", "👍‍", "A️",
     "❤️️️", "🏴\U000e0068\U000e0069\U000e007f", "👍\U000e0068",
-    "‍".join(["👍"] * 9), "\U0001f3fd", None, 5, ["👍"],
+    "‍".join(["👍"] * 9), "\U0001f3fd", 5, ["👍"],
     '\U0001f170\u200d\U0001f171\u200d\U0001f17e\u200d\U0001f17f', '\U0001f170\u200d\U0001f171', '\U0001f201\u200d\U0001f004', '\u2780', '\u2713', '\u2654', '\u2605', '\u2610', '\U0001f469\u200d\u2780', '\U0001f469\u200d\u2713', '\U0001f44d\u200d\U0001f44d', '\U0001f650', '\U0001f800', '\U0001fa00',
 ])
 async def test_free_text_reactions_are_rejected(monkeypatch, fake_client, emoji):
@@ -422,3 +423,9 @@ def test_long_lists_cannot_bury_the_text(args, key):
     name = "create_group" if "members" in args else "send_message"
     lines = _send_summary(name, args)
     assert next(i for i, line in enumerate(lines) if key in line) < 10
+
+
+async def test_null_emoji_counts_as_missing(fake_client):
+    out = await _call(None, "react_to_message",
+                      {"recipient": "+49", "target_author": "+49", "target_timestamp": 1, "emoji": None})
+    assert out.is_error and "Missing required parameter(s): emoji" in out.content[0].text

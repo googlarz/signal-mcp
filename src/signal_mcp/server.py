@@ -32,7 +32,11 @@ from mcp.types import (
     Tool,
 )
 
-from .client import SignalClient, SignalError, _one_conversation, _validate_e164
+from .client import (
+    SignalClient, SignalError, _attachment_files, _direct_target, _one_conversation, _validate_e164,
+    check_edit_text, check_end_session, check_members, check_poll, check_send_options,
+    group_update_params, profile_params,
+)
 from .config import check_signal_cli_version, is_service_installed, lock_is_live
 from .tool_annotations import annotations_for
 from . import __version__, config as _config, desktop as _desktop, mac_dialog as _mac_dialog, store as _store
@@ -2190,6 +2194,11 @@ def _file_state(arguments: dict, extra: list[str] | tuple = ()) -> list[tuple]:
     return state
 
 
+def _resets_session(name: str, arguments: dict) -> bool:
+    """send_message with end_session and an empty message: the one form that sends no text."""
+    return name == "send_message" and arguments.get("end_session") is True and arguments.get("message") == ""
+
+
 def _send_summary(
     name: str, arguments: dict, due: list[dict] | None = None, pack: list | None = None,
 ) -> list[str] | None:
@@ -2242,8 +2251,10 @@ def _send_summary(
         if name == "update_group":
             if all(value is None for key, value in arguments.items() if key != "group_id"):
                 return None
-        elif not any(arguments.get(k) for k in _CONTENT_KEYS):
+        elif not (any(arguments.get(k) for k in _CONTENT_KEYS) or _resets_session(name, arguments)):
             return None
+    if _resets_session(name, arguments):
+        lines.append("Resets the encrypted session with this contact; no message is sent.")
     if name == "schedule_message":
         lines.append(
             f"Not sent now: approving schedules it for {_indented(arguments.get('send_at'))} (local time). "
@@ -2283,6 +2294,85 @@ def _bad_arguments(name: str, arguments: dict) -> str | None:
     if flags:
         return f"{', '.join(flags)} must be true or false, not text or a number. Nothing was sent or changed."
     return None
+
+
+def _group_kwargs(arguments: dict) -> dict:
+    """update_group's arguments as the client names them."""
+    return dict(
+        name=arguments.get("name"),
+        description=arguments.get("description"),
+        add_members=arguments.get("add_members"),
+        remove_members=arguments.get("remove_members"),
+        expiration_seconds=arguments.get("expiration_seconds"),
+        add_admins=arguments.get("add_admins"),
+        remove_admins=arguments.get("remove_admins"),
+        link_mode=arguments.get("link_mode"),
+        avatar_path=arguments.get("avatar"),
+        ban_members=arguments.get("ban_members"),
+        unban_members=arguments.get("unban_members"),
+        reset_link=arguments.get("reset_link") is True,
+        permission_add_member=arguments.get("permission_add_member"),
+        permission_edit_details=arguments.get("permission_edit_details"),
+        permission_send_messages=arguments.get("permission_send_messages"),
+        member_label=arguments.get("member_label"),
+        member_label_emoji=arguments.get("member_label_emoji"),
+    )
+
+
+def _profile_kwargs(arguments: dict) -> dict:
+    return dict(
+        name=arguments.get("name"),
+        about=arguments.get("about"),
+        avatar_path=arguments.get("avatar_path"),
+        remove_avatar=arguments.get("remove_avatar", False),
+        given_name=arguments.get("given_name"),
+        family_name=arguments.get("family_name"),
+        about_emoji=arguments.get("about_emoji"),
+        mobilecoin_address=arguments.get("mobilecoin_address"),
+    )
+
+
+def _precheck(name: str, arguments: dict) -> None:
+    """The argument checks the client makes before sending, run before a human is asked to approve,
+    so nobody approves a call that then fails. Raises SignalError (or ValueError) with the reason."""
+    a, options = arguments, _send_options(arguments)
+    if name == "send_message":
+        _direct_target(a.get("recipient"), a.get("username"))
+        if a.get("end_session"):
+            check_end_session(a.get("message"), options)
+        else:
+            check_send_options(0, **options)
+    elif name == "send_group_message":
+        check_send_options(0, **options)
+    elif name == "send_note_to_self":
+        attachments = a.get("attachments")
+        files = _attachment_files(attachments) if attachments not in (None, []) else []
+        check_send_options(len(files), **options)
+    elif name in ("send_attachment", "send_group_attachment"):
+        if name == "send_attachment":
+            _direct_target(a.get("recipient"), a.get("username"))
+        paths = _attachment_args(a)
+        if not paths:
+            raise ValueError("Either path or paths is required")
+        check_send_options(len(_attachment_files(paths)), **options)
+    elif name == "send_sticker":
+        _validate_e164(a.get("recipient"))
+    elif name == "send_story":
+        if a.get("group_id") == "":
+            raise SignalError("group_id is empty; leave it out to post to My Story")
+        _attachment_files([a.get("path")])
+    elif name == "edit_message":
+        _one_conversation(a.get("recipient"), a.get("group_id"))
+        check_edit_text(a.get("message"))
+    elif name == "create_poll":
+        _one_conversation(a.get("recipient"), a.get("group_id"))
+        check_poll(a.get("question"), a.get("options"))
+    elif name == "create_group":
+        check_members(a.get("members"))
+    elif name == "update_group":
+        group_update_params(a["group_id"], **_group_kwargs(a))
+    elif name == "update_profile":
+        profile_params(**_profile_kwargs(a))
 
 
 def _approved(answer) -> bool:
@@ -2392,6 +2482,8 @@ async def call_tool(
 
     if problem := _bad_arguments(name, arguments):
         return _err(problem)
+    # null means "not given": it must neither switch a default off nor pass for a value
+    arguments = {key: value for key, value in arguments.items() if value is not None}
 
     client = get_client()  # noqa: F841 — used throughout the giant match below
 
@@ -2476,6 +2568,10 @@ async def call_tool(
             due = _store.get_pending_scheduled()
             if not due:
                 return _ok({"processed": 0, "results": []})
+        try:
+            _precheck(name, arguments)
+        except (SignalError, ValueError) as e:
+            return _err(str(e))
         verdict = await _confirm_send(ctx, name, arguments, due, params)
         if isinstance(verdict, InputRequiredResult):
             return verdict
@@ -2723,16 +2819,7 @@ async def call_tool(
             return _ok({"status": "removed", "number": arguments["number"]})
 
         elif name == "update_profile":
-            await client.update_profile(
-                name=arguments.get("name"),
-                about=arguments.get("about"),
-                avatar_path=arguments.get("avatar_path"),
-                remove_avatar=arguments.get("remove_avatar", False),
-                given_name=arguments.get("given_name"),
-                family_name=arguments.get("family_name"),
-                about_emoji=arguments.get("about_emoji"),
-                mobilecoin_address=arguments.get("mobilecoin_address"),
-            )
+            await client.update_profile(**_profile_kwargs(arguments))
             return _ok({"status": "profile updated"})
 
         elif name == "create_group":
@@ -2840,26 +2927,7 @@ async def call_tool(
             return _ok({"status": "contact updated", "number": arguments["number"], "name": arguments.get("name")})
 
         elif name == "update_group":
-            await client.update_group(
-                arguments["group_id"],
-                name=arguments.get("name"),
-                description=arguments.get("description"),
-                add_members=arguments.get("add_members"),
-                remove_members=arguments.get("remove_members"),
-                expiration_seconds=arguments.get("expiration_seconds"),
-                add_admins=arguments.get("add_admins"),
-                remove_admins=arguments.get("remove_admins"),
-                link_mode=arguments.get("link_mode"),
-                avatar_path=arguments.get("avatar"),
-                ban_members=arguments.get("ban_members"),
-                unban_members=arguments.get("unban_members"),
-                reset_link=arguments.get("reset_link") is True,
-                permission_add_member=arguments.get("permission_add_member"),
-                permission_edit_details=arguments.get("permission_edit_details"),
-                permission_send_messages=arguments.get("permission_send_messages"),
-                member_label=arguments.get("member_label"),
-                member_label_emoji=arguments.get("member_label_emoji"),
-            )
+            await client.update_group(arguments["group_id"], **_group_kwargs(arguments))
             return _ok({"status": "group updated", "group_id": arguments["group_id"]})
 
         elif name == "leave_group":

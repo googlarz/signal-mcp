@@ -600,7 +600,7 @@ async def test_update_group_member_lists_are_checked(arguments):
 
 @respx.mock
 @pytest.mark.asyncio
-@pytest.mark.parametrize("members", [DM, [], [""], [DM, 5]])
+@pytest.mark.parametrize("members", [DM, None, [""], [DM, 5]])
 async def test_create_group_members_must_be_a_list_of_texts(members):
     route = respx.post(DAEMON_URL).mock(return_value=reply({"id": "x"}))
     text = await run("create_group", {"name": "g", "members": members})
@@ -614,3 +614,158 @@ async def test_edit_message_needs_text(message):
     route = respx.post(DAEMON_URL).mock(return_value=reply({"timestamp": 5}))
     text = await run("edit_message", {"recipient": DM, "target_timestamp": 1, "message": message})
     assert not route.called and text.startswith("Error:")
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_solo_group_with_no_members_is_allowed():
+    route = respx.post(DAEMON_URL).mock(return_value=reply({"groupId": "NEW=="}))
+    data = json.loads(await run("create_group", {"name": "me only", "members": []}))
+    assert data["status"] == "group created" and params_of(route)["member"] == []
+
+
+# ── review: identifiers survive a partial delivery ───────────────────────────
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_partial_create_group_says_the_group_exists_and_gives_its_id():
+    partial = {"groupId": "NEWGROUP==", "timestamp": 7, "results": PARTIAL["results"]}
+    respx.post(DAEMON_URL).mock(return_value=reply(partial))
+    text = await run("create_group", {"name": "g", "members": [DM, OTHER]})
+    assert text.startswith("Error:")
+    assert "NEWGROUP==" in text and "was created" in text and "do not create it again" in text.lower()
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_partial_poll_keeps_the_timestamp_needed_to_vote_or_close():
+    respx.post(DAEMON_URL).mock(return_value=reply(PARTIAL))
+    text = await run("create_poll", {"group_id": GROUP, "question": "q", "options": ["a", "b"]})
+    assert "timestamp=1700000000000" in text
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_partial_edit_updates_the_stored_body_like_a_full_one():
+    respx.post(DAEMON_URL).mock(side_effect=[reply({"timestamp": 5}), reply(PARTIAL)])
+    await run("send_message", {"recipient": DM, "message": "old"})
+    text = await run("edit_message", {"recipient": DM, "target_timestamp": 5, "message": "new"})
+    assert text.startswith("Error:") and "Do not resend" in text
+    assert [row[1] for row in stored_rows(f"recipient = '{DM}'")] == ["new"]
+
+
+# ── review: odd answers from the daemon after a send ─────────────────────────
+
+ODD_ANSWERS = [
+    httpx.Response(200, content=b""),
+    httpx.Response(200, content=b"null"),
+    httpx.Response(200, content=b"[]"),
+    httpx.Response(200, content=b"<html>oops</html>"),
+    httpx.Response(502, content=b"bad gateway"),
+    httpx.Response(500, json={"error": "boom"}),
+]
+
+
+@respx.mock
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ODD_ANSWERS)
+async def test_unusable_answer_to_a_send_says_it_may_have_been_sent(answer):
+    route = respx.post(DAEMON_URL).mock(return_value=answer)
+    text = await run("send_message", {"recipient": DM, "message": "m"})
+    assert text.startswith("Error:") and "Unexpected error" not in text
+    assert "may have been sent" in text and "before retrying" in text
+    assert route.call_count == 1
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_undecodable_answer_to_a_send_says_it_may_have_been_sent():
+    respx.post(DAEMON_URL).mock(side_effect=httpx.DecodingError("bad gzip"))
+    text = await run("send_message", {"recipient": DM, "message": "m"})
+    assert "may have been sent" in text and "Unexpected error" not in text
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_unusable_answer_to_a_read_makes_no_such_claim():
+    respx.post(DAEMON_URL).mock(return_value=httpx.Response(200, content=b""))
+    text = await run("list_devices", {})
+    assert text.startswith("Error:") and "may have been sent" not in text
+
+
+# ── review: null means "not given" ───────────────────────────────────────────
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_story_allow_replies_null_keeps_replies_on(tmp_path):
+    route = respx.post(DAEMON_URL).mock(return_value=reply({"timestamp": 5}))
+    await run("send_story", {"path": str(a_file(tmp_path, "s.png")), "allow_replies": None})
+    assert "noReplies" not in params_of(route)
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_story_allow_replies_false_still_turns_replies_off(tmp_path):
+    route = respx.post(DAEMON_URL).mock(return_value=reply({"timestamp": 5}))
+    await run("send_story", {"path": str(a_file(tmp_path, "s.png")), "allow_replies": False})
+    assert params_of(route)["noReplies"] is True
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_required_option_given_as_null_is_missing_not_false():
+    route = respx.post(DAEMON_URL).mock(return_value=reply({}))
+    text = await run("send_message_request_response", {"sender": DM, "accept": None})
+    assert not route.called and "Missing required parameter(s): accept" in text
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_null_for_an_undeclared_name_is_still_refused():
+    route = respx.post(DAEMON_URL).mock(return_value=reply({"timestamp": 5}))
+    text = await run("send_message", {"recipient": DM, "message": "m", "Tool": None})
+    assert not route.called and "unknown argument" in text
+
+
+# ── review: a failed bookkeeping write never means "failed" or "send again" ──
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_job_stays_unresent_when_it_cannot_be_marked_sent(monkeypatch, reset_client):
+    route = respx.post(DAEMON_URL).mock(return_value=reply({"timestamp": 5}))
+    first = _store_mod.add_scheduled_message("one", datetime.now() - timedelta(minutes=2), recipient=DM)
+    second = _store_mod.add_scheduled_message("two", datetime.now() - timedelta(minutes=1), recipient=DM)
+    real = _store_mod.mark_scheduled_sent
+    calls = []
+
+    def flaky(row_id):
+        calls.append(row_id)
+        if row_id == first:
+            raise RuntimeError("database is locked")
+        real(row_id)
+
+    monkeypatch.setattr(_store_mod, "mark_scheduled_sent", flaky)
+    results = await reset_client.process_scheduled_messages()
+    assert [r["status"] for r in results] == ["sent", "sent"]
+    assert "could not be marked" in results[0]["warning"]
+    assert route.call_count == 2  # each message went out exactly once
+    jobs = {j["id"]: j["status"] for j in _store_mod.list_scheduled_messages(include_done=True)}
+    assert jobs[first] != "failed" and jobs[second] == "sent"
+    again = await reset_client.process_scheduled_messages()
+    assert route.call_count == 2 and all(r["id"] != first for r in again)
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_a_failing_failure_mark_does_not_skip_later_jobs(monkeypatch, reset_client):
+    respx.post(DAEMON_URL).mock(side_effect=[reply({"results": [
+        {"recipientAddress": {"number": DM}, "type": "UNREGISTERED_FAILURE"}]}), reply({"timestamp": 5})])
+    _store_mod.add_scheduled_message("one", datetime.now() - timedelta(minutes=2), recipient=DM)
+    second = _store_mod.add_scheduled_message("two", datetime.now() - timedelta(minutes=1), recipient=DM)
+
+    def boom(*_args):
+        raise RuntimeError("database is locked")
+
+    monkeypatch.setattr(_store_mod, "mark_scheduled_failed", boom)
+    results = await reset_client.process_scheduled_messages()
+    assert [r["status"] for r in results] == ["failed", "sent"] and results[1]["id"] == second

@@ -165,6 +165,178 @@ def _quote_attachment(spec: str) -> str:
     return ":".join(parts)
 
 
+def check_send_options(
+    file_count: int,
+    quote_author=None, quote_timestamp=None, quote_message=None, quote_mentions=None,
+    quote_text_styles=None, quote_attachments=None, preview_url=None, preview_title=None,
+    preview_description=None, preview_image=None, story_author=None, story_timestamp=None,
+    attachment_dimensions=None, attachment_blurhash=None, **_other,
+) -> None:
+    """Refuse send options that would be dropped or do not fit the files. Nothing is sent or asked first."""
+    quoting = {"quote_author": quote_author, "quote_timestamp": quote_timestamp,
+               "quote_message": quote_message, "quote_mentions": quote_mentions,
+               "quote_text_styles": quote_text_styles, "quote_attachments": quote_attachments}
+    given = [name for name, value in quoting.items() if value]
+    if given and not (quote_author and quote_timestamp):
+        missing = [name for name in ("quote_author", "quote_timestamp") if not quoting[name]]
+        raise SignalError(f"{' and '.join(missing)} required with {', '.join(given)}, "
+                          "otherwise the quote would be dropped")
+    if (preview_title or preview_description or preview_image) and not preview_url:
+        raise SignalError("preview_url is required with preview_title, preview_description and preview_image")
+    if bool(story_author) != bool(story_timestamp):
+        raise SignalError("story_author and story_timestamp are required together")
+    for name, values in (("attachment_dimensions", attachment_dimensions),
+                         ("attachment_blurhash", attachment_blurhash)):
+        if values and len(values) != file_count:
+            raise SignalError(f"{name} has {len(values)} entries but {file_count} file(s) "
+                              "are sent; give one per file (use '' to skip one)")
+    if quote_author and quote_timestamp:
+        for spec in quote_attachments or []:
+            _quote_attachment(spec)
+    if preview_url and preview_image:
+        _checked_send_path(preview_image)
+
+
+def check_end_session(message, options: dict) -> None:
+    if message or any(options.values()):
+        raise SignalError("end_session only resets the session and sends no message: "
+                          "pass message '' and no other options, or send without end_session")
+
+
+def check_poll(question, options) -> None:
+    if not (isinstance(question, str) and question.strip()):
+        raise SignalError("question must not be empty")
+    if not (isinstance(options, list) and all(isinstance(o, str) and o.strip() for o in options)):
+        raise SignalError("options must be a list of non-empty texts")
+    if len(options) < 2:
+        raise SignalError("Poll requires at least 2 options")
+    if len(set(options)) != len(options):
+        raise SignalError("Poll options must all be different")
+
+
+def check_edit_text(message) -> None:
+    if not (isinstance(message, str) and message.strip()):
+        raise SignalError("message must not be empty")
+
+
+def check_members(members) -> None:
+    if not isinstance(members, list):
+        raise SignalError("members must be a list of non-empty texts")
+    _text_list("members", members)  # an empty list is a group of just you
+
+
+def profile_params(
+    name: str | None = None,
+    about: str | None = None,
+    avatar_path: str | None = None,
+    remove_avatar: bool = False,
+    given_name: str | None = None,
+    family_name: str | None = None,
+    about_emoji: str | None = None,
+    mobilecoin_address: str | None = None,
+) -> dict:
+    params: dict = {}
+    # --name is only a CLI alias of --given-name; over JSON-RPC signal-cli
+    # reads "given-name"/"givenName" and silently ignores "name".
+    if given_name is None:
+        given_name = name
+    if given_name is not None:
+        params["givenName"] = given_name
+    if family_name is not None:
+        params["familyName"] = family_name
+    if about is not None:
+        params["about"] = about
+    if about_emoji is not None:
+        params["aboutEmoji"] = about_emoji
+    if mobilecoin_address is not None:
+        params["mobileCoinAddress"] = mobilecoin_address
+    if avatar_path is not None:
+        try:
+            params["avatar"] = str(validate_send_path(avatar_path))
+        except ValueError as e:
+            raise SignalError(str(e)) from e
+    if remove_avatar:
+        params["removeAvatar"] = True
+    if not params:
+        raise SignalError("Nothing to change: give at least one profile field or remove_avatar")
+    return params
+
+
+def group_update_params(
+    group_id: str,
+    name: str | None = None,
+    description: str | None = None,
+    add_members: list[str] | None = None,
+    remove_members: list[str] | None = None,
+    expiration_seconds: int | None = None,
+    add_admins: list[str] | None = None,
+    remove_admins: list[str] | None = None,
+    link_mode: str | None = None,
+    avatar_path: str | None = None,
+    ban_members: list[str] | None = None,
+    unban_members: list[str] | None = None,
+    reset_link: bool = False,
+    permission_add_member: str | None = None,
+    permission_edit_details: str | None = None,
+    permission_send_messages: str | None = None,
+    member_label: str | None = None,
+    member_label_emoji: str | None = None,
+) -> dict:
+    """Update group properties (name, description, members, admins, expiry timer, invite link).
+
+    member_label/member_label_emoji set the CALLING account's own label in the group only.
+    """
+    add_members, remove_members = _text_list("add_members", add_members), _text_list("remove_members", remove_members)
+    add_admins, remove_admins = _text_list("add_admins", add_admins), _text_list("remove_admins", remove_admins)
+    ban_members, unban_members = _text_list("ban_members", ban_members), _text_list("unban_members", unban_members)
+    _no_overlap("add_members", add_members, "remove_members", remove_members)
+    _no_overlap("add_admins", add_admins, "remove_admins", remove_admins)
+    _no_overlap("ban_members", ban_members, "unban_members", unban_members)
+    params: dict = {"groupId": group_id}
+    if name is not None:
+        params["name"] = name
+    if description is not None:
+        params["description"] = description
+    if add_members:
+        params["member"] = add_members
+    if remove_members:
+        params["removeMember"] = remove_members
+    if expiration_seconds is not None:
+        params["expiration"] = expiration_seconds
+    if add_admins:
+        params["admin"] = add_admins
+    if remove_admins:
+        params["removeAdmin"] = remove_admins
+    if link_mode == "reset":
+        # signal-cli's --link has no "reset" choice; resetting is the separate --reset-link flag
+        reset_link = True
+    elif link_mode is not None:
+        # Values: "disabled", "enabled", "enabled-with-approval"
+        params["link"] = link_mode
+    if reset_link:
+        params["resetLink"] = True
+    if avatar_path is not None:
+        params["avatar"] = _checked_send_path(avatar_path)
+    if ban_members:
+        params["ban"] = ban_members
+    if unban_members:
+        params["unban"] = unban_members
+    # Values: "every-member", "only-admins"
+    if permission_add_member is not None:
+        params["setPermissionAddMember"] = permission_add_member
+    if permission_edit_details is not None:
+        params["setPermissionEditDetails"] = permission_edit_details
+    if permission_send_messages is not None:
+        params["setPermissionSendMessages"] = permission_send_messages
+    if member_label is not None:
+        params["memberLabel"] = member_label
+    if member_label_emoji is not None:
+        params["memberLabelEmoji"] = member_label_emoji
+    if len(params) == 1:
+        raise SignalError("Nothing to change: give at least one group setting besides group_id")
+    return params
+
+
 _SIGNAL_ERROR_HINTS: list[tuple[str, str]] = [
     ("untrusted identity", "The contact's device may have changed. Use trust_identity to resolve."),
     ("unverified identity", "The contact's device may have changed. Use trust_identity to resolve."),
@@ -220,9 +392,13 @@ def _partial_delivery(method: str, result, failures: list[dict]) -> PartialDeliv
         return None
     got = ", ".join(_recipient_name(e) for e in reached)
     failed = ", ".join(f"{_recipient_name(e)} ({e.get('type')})" for e in failures)
+    # what the caller needs to carry on with what was created: a poll is voted on by its timestamp,
+    # a new group is found by its id
+    ids = ", ".join(f"{key}={result[key]}" for key in ("groupId", "timestamp")
+                    if isinstance(result, dict) and result.get(key) is not None)
     return PartialDeliveryError(
-        f"Partly delivered: signal-cli sent '{method}' to {got}, but it failed for {failed}. "
-        "Do not resend to the recipients who received it.",
+        f"Partly delivered: signal-cli sent '{method}' to {got}, but it failed for {failed}"
+        f"{f' ({ids})' if ids else ''}. Do not resend to the recipients who received it.",
         result,
     )
 
@@ -600,20 +776,32 @@ class SignalClient:
                     if method in _DELIVERY_METHODS and not never_left:
                         msg += _MAY_HAVE_SENT
                     raise SignalError(msg) from e
-                except (httpx.ReadError, httpx.WriteError, httpx.CloseError, httpx.RemoteProtocolError) as e:
+                except (httpx.ReadError, httpx.WriteError, httpx.CloseError, httpx.RemoteProtocolError,
+                        httpx.DecodingError) as e:
                     # the request may already have reached signal-cli, so never retry it here
                     msg = f"The connection to signal-cli broke during '{method}' ({type(e).__name__})."
                     if method in _DELIVERY_METHODS:
                         msg += _MAY_HAVE_SENT
                     raise SignalError(msg) from e
                 except httpx.HTTPStatusError as e:
-                    raise SignalError(f"signal-cli error: {_enhance_error(str(e))}") from e
+                    msg = f"signal-cli error: {_enhance_error(str(e))}"
+                    if method in _DELIVERY_METHODS and e.response.status_code >= 500:
+                        msg += _MAY_HAVE_SENT  # it may have failed only after sending
+                    raise SignalError(msg) from e
             else:
                 raise SignalError("signal-cli daemon not running. Run: signal-mcp daemon")
 
-        body = r.json()
+        try:
+            body = r.json()
+        except ValueError:
+            body = None
+        if not isinstance(body, dict):
+            # HTTP 200 without a JSON-RPC answer: whether it was delivered is unknown
+            msg = f"signal-cli answered '{method}' with something that is not a JSON-RPC reply."
+            raise SignalError(msg + (_MAY_HAVE_SENT if method in _DELIVERY_METHODS else ""))
         if "error" in body:
-            raw = body["error"].get("message", str(body["error"]))
+            error = body["error"]
+            raw = error.get("message", str(error)) if isinstance(error, dict) else str(error)
             raise SignalError(f"signal-cli error: {_enhance_error(raw)}")
         result = body.get("result", {})
         failures = _find_rpc_failures(result)
@@ -672,24 +860,14 @@ class SignalClient:
         """Add the optional `send` RPC params shared by all send methods.
 
         An option whose partner is missing would be dropped without a word, so it is an error instead."""
-        quoting = {"quote_author": quote_author, "quote_timestamp": quote_timestamp,
-                   "quote_message": quote_message, "quote_mentions": quote_mentions,
-                   "quote_text_styles": quote_text_styles, "quote_attachments": quote_attachments}
-        given = [name for name, value in quoting.items() if value]
-        if given and not (quote_author and quote_timestamp):
-            missing = [name for name in ("quote_author", "quote_timestamp") if not quoting[name]]
-            raise SignalError(f"{' and '.join(missing)} required with {', '.join(given)}, "
-                              "otherwise the quote would be dropped")
-        if (preview_title or preview_description or preview_image) and not preview_url:
-            raise SignalError("preview_url is required with preview_title, preview_description and preview_image")
-        if bool(story_author) != bool(story_timestamp):
-            raise SignalError("story_author and story_timestamp are required together")
-        for name, values in (("attachment_dimensions", attachment_dimensions),
-                             ("attachment_blurhash", attachment_blurhash)):
-            if values and len(values) != len(params.get("attachment", [])):
-                raise SignalError(
-                    f"{name} has {len(values)} entries but {len(params.get('attachment', []))} file(s) "
-                    "are sent; give one per file (use '' to skip one)")
+        check_send_options(
+            len(params.get("attachment", [])), quote_author=quote_author, quote_timestamp=quote_timestamp,
+            quote_message=quote_message, quote_mentions=quote_mentions, quote_text_styles=quote_text_styles,
+            quote_attachments=quote_attachments, preview_url=preview_url, preview_title=preview_title,
+            preview_description=preview_description, preview_image=preview_image,
+            story_author=story_author, story_timestamp=story_timestamp,
+            attachment_dimensions=attachment_dimensions, attachment_blurhash=attachment_blurhash,
+        )
         if quote_author and quote_timestamp:
             params["quoteAuthor"] = quote_author
             params["quoteTimestamp"] = quote_timestamp
@@ -742,9 +920,7 @@ class SignalClient:
         dest = recipient or username
         await self._rate_limiter.acquire()
         if end_session:
-            if message or any(options.values()):
-                raise SignalError("end_session only resets the session and sends no message: "
-                                  "pass message '' and no other options, or send without end_session")
+            check_end_session(message, options)
             ts, confirmed = _sent_timestamp(await self._rpc("send", {**target, "endSession": True}))
             return SendResult(timestamp=ts, recipient=dest, success=True, confirmed=confirmed)
         if formatting:
@@ -1460,42 +1636,8 @@ class SignalClient:
             params["hide"] = True
         await self._rpc("removeContact", params)
 
-    async def update_profile(
-        self,
-        name: str | None = None,
-        about: str | None = None,
-        avatar_path: str | None = None,
-        remove_avatar: bool = False,
-        given_name: str | None = None,
-        family_name: str | None = None,
-        about_emoji: str | None = None,
-        mobilecoin_address: str | None = None,
-    ) -> None:
-        params: dict = {}
-        # --name is only a CLI alias of --given-name; over JSON-RPC signal-cli
-        # reads "given-name"/"givenName" and silently ignores "name".
-        if given_name is None:
-            given_name = name
-        if given_name is not None:
-            params["givenName"] = given_name
-        if family_name is not None:
-            params["familyName"] = family_name
-        if about is not None:
-            params["about"] = about
-        if about_emoji is not None:
-            params["aboutEmoji"] = about_emoji
-        if mobilecoin_address is not None:
-            params["mobileCoinAddress"] = mobilecoin_address
-        if avatar_path is not None:
-            try:
-                params["avatar"] = str(validate_send_path(avatar_path))
-            except ValueError as e:
-                raise SignalError(str(e)) from e
-        if remove_avatar:
-            params["removeAvatar"] = True
-        if not params:
-            raise SignalError("Nothing to change: give at least one profile field or remove_avatar")
-        await self._rpc("updateProfile", params)
+    async def update_profile(self, **fields) -> None:
+        await self._rpc("updateProfile", profile_params(**fields))
 
     # ── Groups ────────────────────────────────────────────────────────────────
 
@@ -1548,92 +1690,26 @@ class SignalClient:
         avatar_path: str | None = None,
     ) -> dict:
         """Create a new Signal group. Returns the new group info."""
-        if not _text_list("members", members):
-            raise SignalError("members must be a non-empty list of texts")
+        check_members(members)
         params: dict = {"name": name, "member": members}
         if description:
             params["description"] = description
         if avatar_path is not None:
             params["avatar"] = _checked_send_path(avatar_path)
-        result = await self._rpc("updateGroup", params)
+        try:
+            result = await self._rpc("updateGroup", params)
+        except PartialDeliveryError as e:
+            group = (e.result or {}).get("groupId") if isinstance(e.result, dict) else None
+            raise PartialDeliveryError(
+                f"The group was created{f' (group_id {group})' if group else ''}: do not create it again. {e}",
+                e.result) from e
         if not isinstance(result, dict):
             raise SignalError(f"updateGroup returned unexpected result: {result!r}")
         return result
 
-    async def update_group(
-        self,
-        group_id: str,
-        name: str | None = None,
-        description: str | None = None,
-        add_members: list[str] | None = None,
-        remove_members: list[str] | None = None,
-        expiration_seconds: int | None = None,
-        add_admins: list[str] | None = None,
-        remove_admins: list[str] | None = None,
-        link_mode: str | None = None,
-        avatar_path: str | None = None,
-        ban_members: list[str] | None = None,
-        unban_members: list[str] | None = None,
-        reset_link: bool = False,
-        permission_add_member: str | None = None,
-        permission_edit_details: str | None = None,
-        permission_send_messages: str | None = None,
-        member_label: str | None = None,
-        member_label_emoji: str | None = None,
-    ) -> None:
-        """Update group properties (name, description, members, admins, expiry timer, invite link).
-
-        member_label/member_label_emoji set the CALLING account's own label in the group only.
-        """
-        add_members, remove_members = _text_list("add_members", add_members), _text_list("remove_members", remove_members)
-        add_admins, remove_admins = _text_list("add_admins", add_admins), _text_list("remove_admins", remove_admins)
-        ban_members, unban_members = _text_list("ban_members", ban_members), _text_list("unban_members", unban_members)
-        _no_overlap("add_members", add_members, "remove_members", remove_members)
-        _no_overlap("add_admins", add_admins, "remove_admins", remove_admins)
-        _no_overlap("ban_members", ban_members, "unban_members", unban_members)
-        params: dict = {"groupId": group_id}
-        if name is not None:
-            params["name"] = name
-        if description is not None:
-            params["description"] = description
-        if add_members:
-            params["member"] = add_members
-        if remove_members:
-            params["removeMember"] = remove_members
-        if expiration_seconds is not None:
-            params["expiration"] = expiration_seconds
-        if add_admins:
-            params["admin"] = add_admins
-        if remove_admins:
-            params["removeAdmin"] = remove_admins
-        if link_mode == "reset":
-            # signal-cli's --link has no "reset" choice; resetting is the separate --reset-link flag
-            reset_link = True
-        elif link_mode is not None:
-            # Values: "disabled", "enabled", "enabled-with-approval"
-            params["link"] = link_mode
-        if reset_link:
-            params["resetLink"] = True
-        if avatar_path is not None:
-            params["avatar"] = _checked_send_path(avatar_path)
-        if ban_members:
-            params["ban"] = ban_members
-        if unban_members:
-            params["unban"] = unban_members
-        # Values: "every-member", "only-admins"
-        if permission_add_member is not None:
-            params["setPermissionAddMember"] = permission_add_member
-        if permission_edit_details is not None:
-            params["setPermissionEditDetails"] = permission_edit_details
-        if permission_send_messages is not None:
-            params["setPermissionSendMessages"] = permission_send_messages
-        if member_label is not None:
-            params["memberLabel"] = member_label
-        if member_label_emoji is not None:
-            params["memberLabelEmoji"] = member_label_emoji
-        if len(params) == 1:
-            raise SignalError("Nothing to change: give at least one group setting besides group_id")
-        await self._rpc("updateGroup", params)
+    async def update_group(self, group_id: str, **changes) -> None:
+        """Update group properties (name, description, members, admins, expiry timer, invite link)."""
+        await self._rpc("updateGroup", group_update_params(group_id, **changes))
 
     async def join_group(self, uri: str) -> dict:
         """Join a group via invite link URI."""
@@ -1885,8 +1961,7 @@ class SignalClient:
         """Edit a previously sent message and update the local store. Returns a warning if only the
         local store could not be updated: the edit itself went out."""
         _one_conversation(recipient, group_id)
-        if not (isinstance(message, str) and message.strip()):
-            raise SignalError("message must not be empty")
+        check_edit_text(message)
         # signal-cli has no "editMessage" RPC method: an edit is a normal "send"
         # with editTimestamp set to the timestamp of the original message.
         params: dict = {"editTimestamp": target_timestamp, "message": message}
@@ -1894,13 +1969,20 @@ class SignalClient:
             params["groupId"] = group_id
         else:
             params["recipient"] = [recipient]
-        await self._rpc("send", params)
+        partial = None
+        try:
+            await self._rpc("send", params)
+        except PartialDeliveryError as e:
+            partial = e  # it reached some recipients, so the stored text follows the edit like a full one
+        warning = None
         try:
             await asyncio.to_thread(_store.update_message_body, target_timestamp, message, self.account)
         except Exception as e:
             logger.warning("edited message could not be updated locally: %s", e)
-            return f"The edit was sent, but it could not be saved in the local store ({e})."
-        return None
+            warning = f"The edit was sent, but it could not be saved in the local store ({e})."
+        if partial:
+            raise partial
+        return warning
 
     async def send_read_receipt(self, sender: str, timestamps: list[int]) -> None:
         await self._rpc("sendReceipt", {
@@ -2076,14 +2158,7 @@ class SignalClient:
     ) -> SendResult:
         """Create a poll and send it to a contact or group."""
         _one_conversation(recipient, group_id)
-        if not (isinstance(question, str) and question.strip()):
-            raise SignalError("question must not be empty")
-        if not (isinstance(options, list) and all(isinstance(o, str) and o.strip() for o in options)):
-            raise SignalError("options must be a list of non-empty texts")
-        if len(options) < 2:
-            raise SignalError("Poll requires at least 2 options")
-        if len(set(options)) != len(options):
-            raise SignalError("Poll options must all be different")
+        check_poll(question, options)
         await self._rate_limiter.acquire()
         # signal-cli's real CLI/RPC keys are "question"/"option"/"no-multi" (multi-select
         # is ON by default, disabled via no-multi) — not "poll-question"/"poll-options"/
@@ -2230,10 +2305,23 @@ class SignalClient:
                     result = await self.send_group_message(job["group_id"], job["message"])
                 else:
                     result = await self.send_message(job["recipient"], job["message"])
-                await asyncio.to_thread(_store.mark_scheduled_sent, job["id"])
-                results.append({"id": job["id"], "status": "sent"} | (
-                    {"timestamp": result.timestamp} if result.confirmed else {"delivery_confirmed": False}))
             except Exception as e:
-                await asyncio.to_thread(_store.mark_scheduled_failed, job["id"], str(e))
+                try:
+                    await asyncio.to_thread(_store.mark_scheduled_failed, job["id"], str(e))
+                except Exception as mark_error:  # the next run's stale-claim sweep will report it
+                    logger.error("scheduled message %s failed (%s) and could not be marked failed: %s",
+                                 job["id"], e, mark_error)
                 results.append({"id": job["id"], "status": "failed", "error": str(e)})
+                continue
+            entry = {"id": job["id"], "status": "sent"} | (
+                {"timestamp": result.timestamp} if result.confirmed else {"delivery_confirmed": False})
+            try:
+                await asyncio.to_thread(_store.mark_scheduled_sent, job["id"])
+            except Exception as mark_error:
+                # It went out. Never mark it failed and never send it again: it stays claimed ("sending").
+                logger.error("scheduled message %s was sent but could not be marked sent: %s",
+                             job["id"], mark_error)
+                entry["warning"] = ("Sent, but the job could not be marked as sent in the local store; "
+                                    "it will not be sent again.")
+            results.append(entry)
         return results

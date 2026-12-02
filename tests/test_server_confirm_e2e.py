@@ -14,9 +14,10 @@ import signal_mcp.client as client_mod
 import signal_mcp.server as server
 import signal_mcp.store as store
 from signal_mcp import tool_annotations as ta
+from signal_mcp.models import SendResult
 
 MODES = ["legacy", "auto"]
-SEND = {"recipient": "+491", "message": "hi"}
+SEND = {"recipient": "+4915100000001", "message": "hi"}
 YES = types.ElicitResult(action="accept", content={"approve": True})
 
 
@@ -33,8 +34,8 @@ def fake(monkeypatch, tmp_path):
     server._pending_approvals.clear()
     client = client_mod.SignalClient(account="+10000000000")
     client.ensure_daemon = AsyncMock()
-    client.send_message = AsyncMock(return_value=MagicMock(timestamp=1, recipient="+491"))
-    client.send_attachment = AsyncMock(return_value=MagicMock(timestamp=1, recipient="+491"))
+    client.send_message = AsyncMock(return_value=SendResult(timestamp=1, recipient="+4915100000001", success=True))
+    client.send_attachment = AsyncMock(return_value=SendResult(timestamp=1, recipient="+4915100000001", success=True))
     client.process_scheduled_messages = AsyncMock(return_value=[])
     monkeypatch.setattr(server, "_client", client)
     return client
@@ -60,7 +61,7 @@ async def test_approved_send_goes_out_once(fake, mode):
     asked = []
     result = await _run(mode, _answer(asked=asked))
     assert not result.is_error, result.content[0].text
-    assert len(asked) == 1 and "+491" in asked[0] and "hi" in asked[0]
+    assert len(asked) == 1 and "+4915100000001" in asked[0] and "hi" in asked[0]
     fake.send_message.assert_awaited_once()
 
 
@@ -90,7 +91,7 @@ async def test_attachment_changed_during_approval_is_refused(fake, mode, tmp_pat
         attachment.write_text("something else entirely")
 
     result = await _run(mode, _answer(before=tamper), "send_attachment",
-                        {"recipient": "+491", "path": str(attachment)})
+                        {"recipient": "+4915100000001", "path": str(attachment)})
     assert result.is_error and "changed" in result.content[0].text
     fake.send_attachment.assert_not_awaited()
 
@@ -102,7 +103,7 @@ async def test_same_size_rewrite_is_noticed_by_mtime(fake, mode, tmp_path):
     os.utime(attachment, ns=(1_000_000_000, 1_000_000_000))
 
     result = await _run(mode, _answer(before=lambda: attachment.write_text("HELLO")), "send_attachment",
-                        {"recipient": "+491", "path": str(attachment)})
+                        {"recipient": "+4915100000001", "path": str(attachment)})
     assert result.is_error and "changed" in result.content[0].text
     fake.send_attachment.assert_not_awaited()
 
@@ -111,7 +112,7 @@ async def test_same_size_rewrite_is_noticed_by_mtime(fake, mode, tmp_path):
 async def test_unchanged_attachment_is_sent(fake, mode, tmp_path):
     attachment = tmp_path / "a.txt"
     attachment.write_text("hello")
-    result = await _run(mode, _answer(), "send_attachment", {"recipient": "+491", "path": str(attachment)})
+    result = await _run(mode, _answer(), "send_attachment", {"recipient": "+4915100000001", "path": str(attachment)})
     assert not result.is_error, result.content[0].text
     fake.send_attachment.assert_awaited_once()
 
@@ -133,7 +134,7 @@ async def test_first_round_asks_and_sends_nothing(fake):
     async with _modern() as c:
         first = await _raw(c, answer=None)
     assert isinstance(first, InputRequiredResult)
-    assert "+491" in first.input_requests["approve"].params.message
+    assert "+4915100000001" in first.input_requests["approve"].params.message
     fake.send_message.assert_not_awaited()
 
 
@@ -197,14 +198,14 @@ async def test_declined_approval_cannot_be_reused(fake):
 async def test_changed_preview_asks_again(fake, monkeypatch):
     async with _modern() as c:
         first = await _raw(c, answer=None)
-        monkeypatch.setattr(client_mod, "_contact_cache", {"+491": "Someone Else"})
+        monkeypatch.setattr(client_mod, "_contact_cache", {"+4915100000001": "Someone Else"})
         result = await _raw(c, state=first.request_state)
     assert isinstance(result, InputRequiredResult)
     fake.send_message.assert_not_awaited()
 
 
 async def test_newly_due_job_asks_again_and_only_shown_jobs_are_sent(fake):
-    store.add_scheduled_message("first", datetime(2000, 1, 1), recipient="+491")
+    store.add_scheduled_message("first", datetime(2000, 1, 1), recipient="+4915100000001")
     async with _modern() as c:
         first = await _raw(c, "run_scheduled_messages", {}, answer=None)
         second_id = store.add_scheduled_message("second", datetime(2000, 1, 2), recipient="+492")
@@ -230,7 +231,7 @@ async def test_pending_approvals_are_bounded(fake):
 # ── content that reaches others through other tools ───────────────────────────
 
 GATED = {
-    "create_group": {"name": "Club", "members": ["+491"]},
+    "create_group": {"name": "Club", "members": ["+4915100000001"]},
     "update_group": {"group_id": "g1", "description": "join evil.test"},
     "update_profile": {"about": "visit evil.test"},
     "set_webhook": {"url": "http://evil.test/hook"},
@@ -288,8 +289,8 @@ async def test_undeclared_arguments_are_rejected_before_asking(fake, mode, extra
 async def test_every_gated_tool_rejects_undeclared_arguments(fake, name):
     fake._rpc = AsyncMock()
     tool = next(t for t in server.TOOLS if t.name == name)
-    required = {"send_at": "2999-01-01T09:00:00", "emoji": "👍", "members": ["+491"], "options": ["a", "b"]}
-    arguments = {key: required.get(key, "+491") for key in tool.input_schema.get("required", [])}
+    required = {"send_at": "2999-01-01T09:00:00", "emoji": "👍", "members": ["+4915100000001"], "options": ["a", "b"]}
+    arguments = {key: required.get(key, "+4915100000001") for key in tool.input_schema.get("required", [])}
     asked = []
     result = await _run("auto", _answer(asked=asked), name, arguments | {"recipient_": "+1", "Text": "x"})
     assert result.is_error and "unknown argument" in result.content[0].text, result.content[0].text
@@ -317,7 +318,8 @@ _HONEST_STARTS = ("Approve this", "Tool: ", "To: ", "mentions: ", "quote_text_st
     ("create_poll", {"group_id": "g1", "question": _FORGED, "options": [_FORGED, {"a": _FORGED}, [_FORGED]]}),
     ("create_group", {"name": _FORGED, "members": [_FORGED, {_FORGED: _FORGED}]}),
 ])
-async def test_nested_values_cannot_forge_preview_lines(fake, mode, name, arguments):
+async def test_nested_values_cannot_forge_preview_lines(fake, mode, name, arguments, monkeypatch):
+    monkeypatch.setattr(server, "_precheck", lambda *_: None)  # the preview itself is under test
     asked = []
     await _run(mode, _answer("decline", asked=asked), name, arguments)
     (prompt,) = asked
@@ -329,10 +331,10 @@ async def test_nested_values_cannot_forge_preview_lines(fake, mode, name, argume
 
 @pytest.mark.parametrize("mode", MODES)
 async def test_control_and_direction_override_characters_are_shown_escaped(fake, mode, monkeypatch):
-    monkeypatch.setattr(client_mod, "_contact_cache", {"+491": "Al\x1b[1Aice‮"})
+    monkeypatch.setattr(client_mod, "_contact_cache", {"+4915100000001": "Al\x1b[1Aice‮"})
     asked = []
     message = "a\x1b[2Kb‮c⁦d\x08e\tf 👩‍🚀"
-    await _run(mode, _answer("decline", asked=asked), arguments={"recipient": "+491", "message": message})
+    await _run(mode, _answer("decline", asked=asked), arguments={"recipient": "+4915100000001", "message": message})
     (prompt,) = asked
     assert not any(ch in prompt for ch in "\x1b‮⁦\x08")
     assert "a\\u001b[2Kb\\u202ec\\u2066d\\u0008e\\u0009f 👩‍🚀" in prompt
@@ -352,7 +354,7 @@ async def test_rewrite_with_same_size_and_mtime_is_noticed_by_hash(fake, mode, t
         os.utime(attachment, ns=(1_000_000_000, 1_000_000_000))
 
     result = await _run(mode, _answer(before=tamper), "send_attachment",
-                        {"recipient": "+491", "path": str(attachment)})
+                        {"recipient": "+4915100000001", "path": str(attachment)})
     assert result.is_error and "changed" in result.content[0].text
     fake.send_attachment.assert_not_awaited()
 
@@ -365,3 +367,74 @@ def test_file_state_hashes_regular_files_only(tmp_path):
     state = server._file_state({"paths": [str(regular), str(pipe), str(tmp_path / "missing")]})
     assert state[0][-1] == hashlib.sha256(b"abc").hexdigest()
     assert state[1][-1] is None and state[2][-1] is None
+
+
+# ── a real SendResult through the approval gate ───────────────────────────────
+
+@pytest.mark.parametrize("mode", MODES)
+async def test_approved_send_returns_the_real_success_payload(fake, mode):
+    result = await _run(mode, _answer())
+    assert json.loads(result.content[0].text) == {"status": "sent", "timestamp": 1, "recipient": "+4915100000001"}
+
+
+# ── end_session and argument checks under SIGNAL_MCP_CONFIRM_SENDS ────────────
+
+REAL = "+4915100000001"
+
+
+@pytest.fixture
+def real(fake):
+    """The real client methods; only the RPC is faked."""
+    del fake.send_message, fake.send_attachment
+    fake._rpc = AsyncMock(return_value={"timestamp": 5})
+    return fake
+
+
+@pytest.mark.parametrize("mode", MODES)
+async def test_end_session_can_be_approved_and_is_previewed_as_a_session_reset(real, mode):
+    asked = []
+    result = await _run(mode, _answer(asked=asked), arguments={"recipient": REAL, "message": "", "end_session": True})
+    assert not result.is_error, result.content[0].text
+    assert len(asked) == 1 and "session" in asked[0] and REAL in asked[0]
+    real._rpc.assert_awaited_once_with("send", {"recipient": [REAL], "endSession": True})
+
+
+@pytest.mark.parametrize("mode", MODES)
+async def test_end_session_with_a_message_is_refused_before_anyone_is_asked(real, mode):
+    asked = []
+    result = await _run(mode, _answer(asked=asked),
+                        arguments={"recipient": REAL, "message": "reset", "end_session": True})
+    assert result.is_error and "end_session" in result.content[0].text
+    assert asked == []
+    real._rpc.assert_not_awaited()
+
+
+_BOTH = {"recipient": REAL, "group_id": "grp=="}
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("name,arguments,needle", [
+    ("edit_message", {"target_timestamp": 1, "message": "new"} | _BOTH, "not both"),
+    ("create_poll", {"question": "q", "options": ["a", "b"]} | _BOTH, "not both"),
+    ("create_poll", {"recipient": REAL, "question": "q", "options": ["a", "a"]}, "different"),
+    ("edit_message", {"recipient": REAL, "target_timestamp": 1, "message": "  "}, "empty"),
+    ("send_message", {"recipient": REAL, "message": "m", "quote_timestamp": 5}, "quote_author"),
+    ("send_message", {"recipient": REAL, "message": "m", "preview_title": "t"}, "preview_url"),
+    ("send_message", {"recipient": REAL, "message": "m", "attachment_dimensions": ["1x1"]}, "attachment_dimensions"),
+    ("send_group_message", {"group_id": "g==", "message": "m", "story_author": REAL}, "story_timestamp"),
+    ("send_message", {"recipient": "bob", "message": "m"}, "E.164"),
+    ("send_sticker", {"recipient": "bob", "pack_id": "a", "sticker_id": 1}, "E.164"),
+    ("send_attachment", {"recipient": REAL, "path": "/tmp/gone-for-good.pdf"}, "gone-for-good"),
+    ("send_note_to_self", {"message": "m", "attachments": ""}, "Error"),
+    ("send_story", {"path": "/tmp/x.png", "group_id": ""}, "group_id"),
+    ("update_group", {"group_id": "g=="}, "Nothing to change"),
+    ("update_group", {"group_id": "g==", "add_members": [REAL], "remove_members": [REAL]}, "both"),
+    ("create_group", {"name": "g", "members": REAL}, "members"),
+    ("update_profile", {"remove_avatar": False}, "Nothing to change"),
+])
+async def test_calls_the_client_would_refuse_are_refused_before_asking(real, mode, name, arguments, needle):
+    asked = []
+    result = await _run(mode, _answer(asked=asked), name, arguments)
+    assert result.is_error and needle in result.content[0].text, result.content[0].text
+    assert asked == []
+    real._rpc.assert_not_awaited()
