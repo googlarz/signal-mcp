@@ -209,3 +209,4 @@ class SendResult:
     recipient: str
     success: bool
     error: str | None = None
+    files: list = field(default_factory=list)  # {name, bytes} of each file that was sent

@@ -243,9 +243,11 @@ async def test_block_contact(client):
 
 @respx.mock
 @pytest.mark.asyncio
-async def test_send_attachment(client):
+async def test_send_attachment(client, tmp_path):
+    photo = tmp_path / "photo.jpg"
+    photo.write_bytes(b"x")
     respx.post(DAEMON_URL).mock(return_value=httpx.Response(200, json=rpc_ok({"timestamp": 5555})))
-    result = await client.send_attachment("+19999999999", "/tmp/photo.jpg", caption="Look!")
+    result = await client.send_attachment("+19999999999", str(photo), caption="Look!")
     assert result.success is True
 
 
@@ -373,10 +375,12 @@ async def test_send_message_rpc_params(client, tmp_path, monkeypatch):
 
 @respx.mock
 @pytest.mark.asyncio
-async def test_send_group_attachment_rpc_params(client):
+async def test_send_group_attachment_rpc_params(client, tmp_path):
     """send_group_attachment must use 'send' method and groupId as a string."""
+    photo = tmp_path / "file.jpg"
+    photo.write_bytes(b"x")
     route = respx.post(DAEMON_URL).mock(return_value=httpx.Response(200, json=rpc_ok({"timestamp": 1})))
-    await client.send_group_attachment("grp123==", "/tmp/file.jpg")
+    await client.send_group_attachment("grp123==", str(photo))
     import json
     body = json.loads(route.calls[0].request.read())
     assert body["method"] == "send"
@@ -401,8 +405,11 @@ async def test_send_read_receipt_rpc_params(client):
 
 @respx.mock
 @pytest.mark.asyncio
-async def test_send_attachment_expands_tilde(client):
+async def test_send_attachment_expands_tilde(client, tmp_path, monkeypatch):
     """send_attachment must expand ~ in paths."""
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / "Downloads").mkdir()
+    (tmp_path / "Downloads" / "file.jpg").write_bytes(b"x")
     route = respx.post(DAEMON_URL).mock(return_value=httpx.Response(200, json=rpc_ok({"timestamp": 1})))
     await client.send_attachment("+19999999999", "~/Downloads/file.jpg")
     import json
@@ -471,9 +478,11 @@ async def test_send_group_message_with_mentions_rpc_params(client):
 
 @respx.mock
 @pytest.mark.asyncio
-async def test_send_attachment_view_once_rpc_params(client):
+async def test_send_attachment_view_once_rpc_params(client, tmp_path):
+    photo = tmp_path / "photo.jpg"
+    photo.write_bytes(b"x")
     route = respx.post(DAEMON_URL).mock(return_value=httpx.Response(200, json=rpc_ok({"timestamp": 3})))
-    await client.send_attachment("+19999999999", "/tmp/photo.jpg", view_once=True)
+    await client.send_attachment("+19999999999", str(photo), view_once=True)
     import json
     params = json.loads(route.calls[0].request.read())["params"]
     assert params["viewOnce"] is True
@@ -602,9 +611,11 @@ async def test_receive_message_parses_quote(client):
 
 @respx.mock
 @pytest.mark.asyncio
-async def test_send_group_attachment_saves_to_store(client):
+async def test_send_group_attachment_saves_to_store(client, tmp_path):
+    photo = tmp_path / "photo.jpg"
+    photo.write_bytes(b"x")
     respx.post(DAEMON_URL).mock(return_value=httpx.Response(200, json=rpc_ok({"timestamp": 1700000000000})))
-    await client.send_group_attachment("grp123", "/tmp/photo.jpg", caption="look!")
+    await client.send_group_attachment("grp123", str(photo), caption="look!")
     msgs = _store_mod.get_conversation("grp123")
     assert any(m.group_id == "grp123" for m in msgs)
 
