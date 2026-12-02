@@ -1063,3 +1063,26 @@ def test_receive_watch_posts_to_webhook(runner):
     assert result.exit_code == 0
     assert "Webhook: https://example.test/hook" in result.output
     post.assert_awaited_once_with("https://example.test/hook", [msg])
+
+
+def test_run_scheduled_without_a_timestamp_does_not_crash(runner):
+    results = [{"id": 1, "status": "sent", "delivery_confirmed": False},
+               {"id": 2, "status": "sent", "timestamp": 5, "warning": "Sent, but not marked."}]
+    client = _mock_client(process_scheduled_messages=AsyncMock(return_value=results))
+    with patch("signal_mcp.cli.SignalClient", return_value=client):
+        result = runner.invoke(cli, ["run-scheduled"])
+    assert result.exit_code == 0, result.output
+    assert "Sent  id=1" in result.output and "not confirmed" in result.output
+    assert "Sent  id=2" in result.output and "Sent, but not marked." in result.output
+
+
+def test_send_reports_an_unconfirmed_send_and_the_warning(runner):
+    from signal_mcp.models import SendResult
+    sent = SendResult(timestamp=1, recipient="+19999999999", success=True, confirmed=False,
+                      warning="The message was sent, but it could not be saved in the local store (x).")
+    client = _mock_client(send_message=AsyncMock(return_value=sent))
+    with patch("signal_mcp.cli.SignalClient", return_value=client):
+        result = runner.invoke(cli, ["send", "+19999999999", "Hello!"])
+    assert result.exit_code == 0
+    assert "not confirmed" in result.output and "could not be saved" in result.output
+    assert "timestamp: 1" not in result.output

@@ -32,7 +32,11 @@ from mcp.types import (
     Tool,
 )
 
-from .client import SignalClient, SignalError
+from .client import (
+    SignalClient, SignalError, _attachment_files, _direct_target, _one_conversation, _validate_e164,
+    check_edit_text, check_end_session, check_members, check_mentions, check_poll, check_send_options,
+    group_update_params, profile_params,
+)
 from .config import check_signal_cli_version, is_service_installed, lock_is_live
 from .tool_annotations import annotations_for
 from . import __version__, config as _config, desktop as _desktop, mac_dialog as _mac_dialog, store as _store
@@ -184,6 +188,19 @@ def _err(msg: str) -> CallToolResult:
     return CallToolResult(content=[TextContent(type="text", text=f"Error: {msg}")], is_error=True)
 
 
+def _sent(result, status: str = "sent", **fields) -> CallToolResult:
+    """The success of a send. Says so when signal-cli gave no timestamp (the message may still have
+    gone out) or when only the local save failed."""
+    data = {"status": status, **({"timestamp": result.timestamp} if result.confirmed else {}), **fields}
+    if not result.confirmed:
+        data["delivery_confirmed"] = False
+        data["note"] = ("signal-cli accepted the send but returned no timestamp, so delivery is not confirmed; "
+                        "check the conversation before sending again. Any local copy carries this computer's clock time.")
+    if result.warning:
+        data["warning"] = result.warning
+    return _ok(data)
+
+
 def _parse_send_at(value) -> datetime:
     """Parse schedule_message's local send_at; ValueError explains what is wrong with it."""
     for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M"):
@@ -290,8 +307,10 @@ _SEND_OPTION_KEYS = tuple({
 })
 
 
-def _send_options(arguments: dict) -> dict:
-    return {k: arguments[k] for k in _SEND_OPTION_KEYS if k in arguments}
+def _send_options(arguments: dict, name: str) -> dict:
+    """The send options this tool declares; an option it does not declare is never read."""
+    declared = next(t for t in TOOLS if t.name == name).input_schema["properties"]
+    return {k: arguments[k] for k in _SEND_OPTION_KEYS if k in arguments and k in declared}
 
 
 TOOLS = [
@@ -310,11 +329,13 @@ TOOLS = [
             'also appear in the text), preview_title (needed for the card to render), preview_description, preview_image '
             '(local file). Story reply: story_author (E.164, required with story_timestamp) + story_timestamp (ms). '
             'no_urgent=true sends without a push notification; notify_self=true delivers a normal notifying message if '
-            'you are among the recipients. end_session=true instead resets the encrypted session (message ignored; '
-            "troubleshooting only). Contacts Signal's servers; not idempotent (repeating sends a duplicate); sends share "
+            'you are among the recipients. end_session=true instead resets the encrypted session (pass message "" and '
+            "no other option, otherwise an error; troubleshooting only). Contacts Signal's servers; not idempotent (repeating sends a duplicate); sends share "
             'a 20-per-minute rate limit (calls wait rather than fail). The sent message is saved to the local store. '
             'Returns {status, timestamp, recipient}; timestamp is the target_timestamp for edit_message, react_to_message'
-            ' or delete_message.'
+            ' or delete_message. If signal-cli answers without a timestamp the result has delivery_confirmed=false and no '
+            'timestamp: the message may have gone out, so check the conversation before sending again. A warning means it '
+            'was sent but not saved locally. Argument names the tool does not declare are an error.'
         ),
         inputSchema={
             "type": "object",
@@ -389,10 +410,12 @@ TOOLS = [
             'thread a follow-up under an earlier note pass quote_author (your own number) + quote_timestamp (from a prior'
             ' send_note_to_self result); quote_message, quote_mentions, quote_text_styles, quote_attachments optionally '
             'shape the quote bubble. Link preview card: preview_url (must also appear in the text), preview_title (needed'
-            ' for the card to render), preview_description, preview_image (local file). no_urgent=true sends without a '
+            ' for the card to render), preview_description, preview_image (local file). attachment_dimensions and '
+            'attachment_blurhash: one entry per attached file, in order. no_urgent=true sends without a '
             'push notification; notify_self=true delivers a normal notifying message if you are among the recipients. '
             'Combine content in one call rather than several. Not idempotent; shares the 20-sends-per-minute rate limit. '
-            'Saved to the local store. Returns {status, timestamp}.'
+            'Saved to the local store. Returns {status, timestamp}, plus files [{name, bytes}] when files were attached: '
+            'compare it with what you were asked to send. A missing file stops the send before anything goes out.'
         ),
         inputSchema={
             "type": "object",
@@ -403,11 +426,13 @@ TOOLS = [
                     "description": "File paths to attach (e.g. a QR code or screenshot)",
                     "items": {"type": "string"},
                 },
+                **_QUOTE_PROPS,
                 "quote_author": {"type": "string", "description": "Your own account number, to thread this note under a previous one"},
                 "quote_timestamp": {"type": "integer", "description": "Timestamp of the note being followed up on (from a prior send_note_to_self result)"},
                 **_PREVIEW_PROPS,
                 **_DELIVERY_PROPS,
                 **_VOICE_NOTE_PROPS,
+                **_ATTACHMENT_META_PROPS,
             },
             "required": ["message"],
         },
@@ -420,7 +445,7 @@ TOOLS = [
             'instead, and send a new message to reach different people. Only the text changes — attachments, quotes and '
             'reactions stay. target_timestamp: ms timestamp of the original (from the send_* result or the message id in '
             'get_conversation). message: the new full text (no formatting conversion). Give recipient (E.164) for a DM or'
-            ' group_id (from list_groups) for a group; neither is an error. Signal only accepts edits of your own '
+            ' group_id (from list_groups) for a group; neither or both is an error. Signal only accepts edits of your own '
             "messages. Contacts Signal's servers and overwrites the stored body locally (the old text is not kept); "
             'repeating the same edit has no further effect. Returns {status, target_timestamp}.'
         ),
@@ -580,7 +605,9 @@ TOOLS = [
             'Reply/quote: quote_author (E.164) + quote_timestamp (ms) of the original; quote_message (quoted text; '
             'default: looked up in the local store), quote_mentions ({start, length, author}), quote_text_styles '
             "('start:length:STYLE') and quote_attachments ('contentType[:filename[:previewFile]]') only shape the quote "
-            'bubble. no_urgent=true sends without a push notification; notify_self=true delivers a normal notifying '
+            'bubble. Link preview card: preview_url (must also appear in the caption), preview_title, preview_description, '
+            'preview_image (local file). Story reply: story_author (E.164) + story_timestamp (ms), both or neither. '
+            'no_urgent=true sends without a push notification; notify_self=true delivers a normal notifying '
             "message if you are among the recipients. Contacts Signal's servers; not idempotent (repeating sends a "
             'duplicate); sends share a 20-per-minute rate limit (calls wait rather than fail). Saved to the local store '
             '(caption as body). Returns {status, timestamp}.'
@@ -597,6 +624,8 @@ TOOLS = [
                 **_VOICE_NOTE_PROPS,
                 **_ATTACHMENT_META_PROPS,
                 **_QUOTE_PROPS,
+                **_PREVIEW_PROPS,
+                **_STORY_REPLY_PROPS,
                 **_DELIVERY_PROPS,
             },
         },
@@ -613,7 +642,9 @@ TOOLS = [
             ' as a voice note. attachment_dimensions (WIDTHxHEIGHT per file, in order) and attachment_blurhash (BlurHash per file, in order) give clients a size and a preview before download; an empty string skips a file. Reply/quote: quote_author (E.164) + quote_timestamp (ms) of the original; quote_message '
             '(quoted text; default: looked up in the local store), quote_mentions ({start, length, author}), '
             "quote_text_styles ('start:length:STYLE') and quote_attachments ('contentType[:filename[:previewFile]]') only"
-            ' shape the quote bubble. no_urgent=true sends without a push notification; notify_self=true delivers a '
+            ' shape the quote bubble. Link preview card: preview_url (must also appear in the caption), preview_title, '
+            'preview_description, preview_image (local file). Story reply: story_author (E.164) + story_timestamp (ms), '
+            'both or neither. no_urgent=true sends without a push notification; notify_self=true delivers a '
             "normal notifying message if you are among the recipients. Contacts Signal's servers; not idempotent "
             '(repeating sends a duplicate); sends share a 20-per-minute rate limit (calls wait rather than fail). Saved '
             'to the local store (caption as body). Returns {status, timestamp}.'
@@ -629,6 +660,8 @@ TOOLS = [
                 **_VOICE_NOTE_PROPS,
                 **_ATTACHMENT_META_PROPS,
                 **_QUOTE_PROPS,
+                **_PREVIEW_PROPS,
+                **_STORY_REPLY_PROPS,
                 **_DELIVERY_PROPS,
             },
             "required": ["group_id"],
@@ -640,7 +673,7 @@ TOOLS = [
             'Add or remove your emoji reaction on a message in a DM or group. Use to acknowledge without replying; use '
             "send_message / send_group_message for a text reply. target_author: E.164 number of the message's sender; "
             "target_timestamp: its ms timestamp (message id in get_conversation, or a send_* result). emoji: exactly one emoji, e.g. '👍'; text is rejected. "
-            'Give recipient (E.164) for a DM or group_id for a group; neither is an error. You have at most one reaction '
+            'Give recipient (E.164) for a DM or group_id for a group; neither or both is an error. You have at most one reaction '
             'per message: a new emoji replaces the old one, repeating the same one changes nothing. remove=true retracts '
             "that reaction (emoji still required; default false). Contacts Signal's servers; not stored locally. Returns "
             "{status: 'reaction sent' | 'reaction removed'}."
@@ -1154,7 +1187,7 @@ TOOLS = [
             'Pin a message at the top of a DM or group conversation for all participants. Pinning is visible to everyone '
             "— don't use it as a private bookmark (send_note_to_self instead). Use unpin_message to remove a pin. "
             "target_author: E.164 number of the message's sender; target_timestamp: its ms timestamp (message id in "
-            'get_conversation). Give recipient (E.164) for a DM or group_id for a group; neither is an error. Contacts '
+            'get_conversation). Give recipient (E.164) for a DM or group_id for a group; neither or both is an error. Contacts '
             "Signal's servers; pinning an already pinned message changes nothing. Returns {status: 'message pinned'}."
         ),
         inputSchema={
@@ -1174,7 +1207,7 @@ TOOLS = [
             'Remove a pinned message from the top of a DM or group conversation for all participants; the message itself '
             "stays. Use pin_message to pin. target_author: E.164 number of the pinned message's sender; target_timestamp:"
             ' its ms timestamp (message id in get_conversation). Give recipient (E.164) for a DM or group_id for a group;'
-            " neither is an error. Contacts Signal's servers; repeating has no further effect. Returns {status: 'message "
+            " neither or both is an error. Contacts Signal's servers; repeating has no further effect. Returns {status: 'message "
             "unpinned'}."
         ),
         inputSchema={
@@ -1294,7 +1327,7 @@ TOOLS = [
             'Create a poll and send it to a contact or group. Use vote_poll to vote and terminate_poll to close it. '
             'question: the poll text; options: answer strings (at least 2, else an error); multi_select=true lets voters '
             'pick several answers (default false = single choice). Give recipient (E.164) for a DM or group_id (from '
-            "list_groups) for a group; neither is an error. Contacts Signal's servers; not idempotent (each call sends a "
+            "list_groups) for a group; neither or both is an error. Contacts Signal's servers; not idempotent (each call sends a "
             "new poll); shares the 20-sends-per-minute rate limit; not saved to the local store. Returns {status: 'poll "
             "created', timestamp} — the timestamp (with your number as author) identifies the poll for vote_poll and "
             'terminate_poll.'
@@ -1319,7 +1352,7 @@ TOOLS = [
             "target_author (E.164 number of the poll's creator) + target_timestamp (ms timestamp of the poll message, "
             "from create_poll or get_conversation). votes: 0-based indices into the poll's options — exactly one for a "
             'single-choice poll, all chosen indices at once for multi-select (each call replaces your previous vote). '
-            'Give recipient (E.164) for a DM poll or group_id for a group poll; neither is an error. Voting on a '
+            'Give recipient (E.164) for a DM poll or group_id for a group poll; neither or both is an error. Voting on a '
             "terminated poll fails. Contacts Signal's servers; a local per-poll counter is incremented so re-votes "
             "supersede earlier ones. Returns {status: 'vote sent'}."
         ),
@@ -1342,7 +1375,7 @@ TOOLS = [
             'Irreversible. Use vote_poll to vote, create_poll to start a new one. Only the creator can terminate. '
             'target_author: your own E.164 number (accepted for symmetry with vote_poll; only the timestamp is sent); '
             'target_timestamp: ms timestamp of the poll (from create_poll or get_conversation). Give recipient (E.164) '
-            "for a DM poll or group_id for a group poll; neither is an error. Contacts Signal's servers. Returns {status:"
+            "for a DM poll or group_id for a group poll; neither or both is an error. Contacts Signal's servers. Returns {status:"
             " 'poll terminated'}."
         ),
         inputSchema={
@@ -1361,8 +1394,8 @@ TOOLS = [
         description=(
             "Set or turn off the disappearing-messages timer of a one-to-one or group chat. expiration_seconds (required): "
             "lifetime of new messages in seconds, 0 disables; common values 3600 (1h), 86400 (1d), 604800 (1w), 2592000 "
-            "(30d). Pass recipient (E.164) for a direct chat or group_id (from list_groups) for a group; one is required, "
-            "and group_id wins if both are given. Every participant is notified and the timer applies to new messages; "
+            "(30d). Pass recipient (E.164) for a direct chat or group_id (from list_groups) for a group; exactly one, "
+            "both is an error. Every participant is notified and the timer applies to new messages; "
             "already sent messages are unaffected. For a group this is the same as update_group with expiration_seconds. "
             "Returns status and seconds."
         ),
@@ -1371,7 +1404,7 @@ TOOLS = [
             "properties": {
                 "expiration_seconds": {"type": "integer", "description": "Timer in seconds (0 to disable). Common: 3600=1h, 86400=1d, 604800=1w"},
                 "recipient": {"type": "string", "description": "Phone number (E.164) for a direct conversation"},
-                "group_id": {"type": "string", "description": "Group ID (from list_groups) for a group conversation; wins if recipient is also given"},
+                "group_id": {"type": "string", "description": "Group ID (from list_groups) for a group conversation; not together with recipient"},
             },
             "required": ["expiration_seconds"],
         },
@@ -2173,6 +2206,11 @@ def _file_state(arguments: dict, extra: list[str] | tuple = ()) -> list[tuple]:
     return state
 
 
+def _resets_session(name: str, arguments: dict) -> bool:
+    """send_message with end_session and an empty message: the one form that sends no text."""
+    return name == "send_message" and arguments.get("end_session") is True and arguments.get("message") == ""
+
+
 def _send_summary(
     name: str, arguments: dict, due: list[dict] | None = None, pack: list | None = None,
 ) -> list[str] | None:
@@ -2225,8 +2263,10 @@ def _send_summary(
         if name == "update_group":
             if all(value is None for key, value in arguments.items() if key != "group_id"):
                 return None
-        elif not any(arguments.get(k) for k in _CONTENT_KEYS):
+        elif not (any(arguments.get(k) for k in _CONTENT_KEYS) or _resets_session(name, arguments)):
             return None
+    if _resets_session(name, arguments):
+        lines.append("Resets the encrypted session with this contact; no message is sent.")
     if name == "schedule_message":
         lines.append(
             f"Not sent now: approving schedules it for {_indented(arguments.get('send_at'))} (local time). "
@@ -2250,16 +2290,102 @@ def _send_summary(
     return lines
 
 
-def _undeclared_arguments(name: str, arguments: dict) -> str | None:
-    """Refuse argument names the tool does not declare: shown in the preview they could pose as its
-    lines or bury the real content."""
+def _bad_arguments(name: str, arguments: dict) -> str | None:
+    """Refuse what the tool would otherwise quietly ignore or misread: argument names it does not
+    declare (shown in an approval preview they could also pose as its lines), and true/false options
+    given as anything else (the text "false" is truthy)."""
     declared = next(t for t in TOOLS if t.name == name).input_schema.get("properties", {})
     unknown = [key for key in arguments if key not in declared]
-    if not unknown:
-        return None
-    shown = ", ".join(repr(key[:40]) for key in unknown[:5])
-    more = f" and {len(unknown) - 5} more" if len(unknown) > 5 else ""
-    return f"Unknown argument(s) for {name}: {shown}{more}; nothing was sent or changed."
+    if unknown:
+        shown = ", ".join(key[:30] for key in unknown[:5])
+        more = f" and {len(unknown) - 5} more" if len(unknown) > 5 else ""
+        return (f"unknown argument(s) for {name}: {shown}{more}. Accepted: {', '.join(declared) or 'none'}; "
+                "nothing was sent or changed.")
+    flags = [key for key, value in arguments.items()
+             if declared[key].get("type") == "boolean" and value is not None and not isinstance(value, bool)]
+    if flags:
+        return f"{', '.join(flags)} must be true or false, not text or a number. Nothing was sent or changed."
+    return None
+
+
+def _group_kwargs(arguments: dict) -> dict:
+    """update_group's arguments as the client names them."""
+    return dict(
+        name=arguments.get("name"),
+        description=arguments.get("description"),
+        add_members=arguments.get("add_members"),
+        remove_members=arguments.get("remove_members"),
+        expiration_seconds=arguments.get("expiration_seconds"),
+        add_admins=arguments.get("add_admins"),
+        remove_admins=arguments.get("remove_admins"),
+        link_mode=arguments.get("link_mode"),
+        avatar_path=arguments.get("avatar"),
+        ban_members=arguments.get("ban_members"),
+        unban_members=arguments.get("unban_members"),
+        reset_link=arguments.get("reset_link") is True,
+        permission_add_member=arguments.get("permission_add_member"),
+        permission_edit_details=arguments.get("permission_edit_details"),
+        permission_send_messages=arguments.get("permission_send_messages"),
+        member_label=arguments.get("member_label"),
+        member_label_emoji=arguments.get("member_label_emoji"),
+    )
+
+
+def _profile_kwargs(arguments: dict) -> dict:
+    return dict(
+        name=arguments.get("name"),
+        about=arguments.get("about"),
+        avatar_path=arguments.get("avatar_path"),
+        remove_avatar=arguments.get("remove_avatar", False),
+        given_name=arguments.get("given_name"),
+        family_name=arguments.get("family_name"),
+        about_emoji=arguments.get("about_emoji"),
+        mobilecoin_address=arguments.get("mobilecoin_address"),
+    )
+
+
+def _precheck(name: str, arguments: dict) -> None:
+    """The argument checks the client makes before sending, run before a human is asked to approve,
+    so nobody approves a call that then fails. Raises SignalError (or ValueError) with the reason."""
+    a, options = arguments, _send_options(arguments, name)
+    if name == "send_message":
+        _direct_target(a.get("recipient"), a.get("username"))
+        if a.get("end_session"):
+            check_end_session(a.get("message"), options)
+        else:
+            check_send_options(0, **options)
+    elif name == "send_group_message":
+        check_mentions(a.get("mentions"))
+        check_send_options(0, **options)
+    elif name == "send_note_to_self":
+        attachments = a.get("attachments")
+        files = _attachment_files(attachments) if attachments not in (None, []) else []
+        check_send_options(len(files), **options)
+    elif name in ("send_attachment", "send_group_attachment"):
+        if name == "send_attachment":
+            _direct_target(a.get("recipient"), a.get("username"))
+        paths = _attachment_args(a)
+        if not paths:
+            raise ValueError("Either path or paths is required")
+        check_send_options(len(_attachment_files(paths)), **options)
+    elif name == "send_sticker":
+        _validate_e164(a.get("recipient"))
+    elif name == "send_story":
+        if a.get("group_id") == "":
+            raise SignalError("group_id is empty; leave it out to post to My Story")
+        _attachment_files([a.get("path")])
+    elif name == "edit_message":
+        _one_conversation(a.get("recipient"), a.get("group_id"))
+        check_edit_text(a.get("message"))
+    elif name == "create_poll":
+        _one_conversation(a.get("recipient"), a.get("group_id"))
+        check_poll(a.get("question"), a.get("options"))
+    elif name == "create_group":
+        check_members(a.get("members"))
+    elif name == "update_group":
+        group_update_params(a["group_id"], **_group_kwargs(a))
+    elif name == "update_profile":
+        profile_params(**_profile_kwargs(a))
 
 
 def _approved(answer) -> bool:
@@ -2367,9 +2493,10 @@ async def call_tool(
     if _NO_ADMIN_TOOLS and name in _ADMIN_TOOLS:
         return _err("This tool is disabled on this server (SIGNAL_MCP_NO_ADMIN_TOOLS).")
 
-    if _CONFIRM_SENDS and name in _CONFIRM_TOOLS:
-        if problem := _undeclared_arguments(name, arguments):
-            return _err(problem)
+    if problem := _bad_arguments(name, arguments):
+        return _err(problem)
+    # null means "not given": it must neither switch a default off nor pass for a value
+    arguments = {key: value for key, value in arguments.items() if value is not None}
 
     client = get_client()  # noqa: F841 — used throughout the giant match below
 
@@ -2439,8 +2566,11 @@ async def call_tool(
         if not arguments.get("recipient") and not arguments.get("group_id"):
             return _err("Either 'recipient' or 'group_id' is required")
         try:
+            _one_conversation(arguments.get("recipient"), arguments.get("group_id"))
+            if arguments.get("recipient"):
+                _validate_e164(arguments["recipient"])
             send_at = _parse_send_at(arguments["send_at"])
-        except ValueError as e:
+        except (SignalError, ValueError) as e:
             return _err(str(e))
 
     # Ask the human, if configured, only about calls that are otherwise valid.
@@ -2451,6 +2581,12 @@ async def call_tool(
             due = _store.get_pending_scheduled()
             if not due:
                 return _ok({"processed": 0, "results": []})
+        try:
+            _precheck(name, arguments)
+        except (SignalError, ValueError) as e:
+            return _err(str(e))
+        except Exception as e:  # a wrongly typed argument: fail closed, as an error the caller can read
+            return _err(f"Invalid arguments ({type(e).__name__}: {e}); nothing was sent or changed.")
         verdict = await _confirm_send(ctx, name, arguments, due, params)
         if isinstance(verdict, InputRequiredResult):
             return verdict
@@ -2469,47 +2605,48 @@ async def call_tool(
                 username=arguments.get("username"),
                 end_session=arguments.get("end_session", False),
                 formatting=bool(arguments.get("formatting", False)),
-                **_send_options(arguments),
+                **_send_options(arguments, name),
             )
-            return _ok({"status": "sent", "timestamp": result.timestamp, "recipient": result.recipient})
+            return _sent(result, recipient=result.recipient)
 
         elif name == "send_group_message":
             result = await client.send_group_message(
                 arguments["group_id"], arguments["message"],
                 mentions=arguments.get("mentions"),
                 formatting=bool(arguments.get("formatting", False)),
-                **_send_options(arguments),
+                **_send_options(arguments, name),
             )
-            return _ok({"status": "sent", "timestamp": result.timestamp, "group_id": result.recipient})
+            return _sent(result, group_id=result.recipient)
 
         elif name == "send_note_to_self":
             result = await client.send_note_to_self(
                 arguments["message"],
                 attachments=arguments.get("attachments"),
-                **_send_options(arguments),
+                **_send_options(arguments, name),
             )
-            return _ok({"status": "sent", "timestamp": result.timestamp})
+            return _sent(result, **({"files": result.files} if result.files else {}))
 
         elif name == "edit_message":
-            await client.edit_message(
+            warning = await client.edit_message(
                 target_timestamp=arguments["target_timestamp"],
                 message=arguments["message"],
                 recipient=arguments.get("recipient"),
                 group_id=arguments.get("group_id"),
             )
-            return _ok({"status": "message edited", "target_timestamp": arguments["target_timestamp"]})
+            return _ok({"status": "message edited", "target_timestamp": arguments["target_timestamp"],
+                        **({"warning": warning} if warning else {})})
 
         elif name == "send_sticker":
             result = await client.send_sticker(
                 arguments["recipient"], arguments["pack_id"], arguments["sticker_id"]
             )
-            return _ok({"status": "sent", "timestamp": result.timestamp})
+            return _sent(result)
 
         elif name == "send_group_sticker":
             result = await client.send_group_sticker(
                 arguments["group_id"], arguments["pack_id"], arguments["sticker_id"]
             )
-            return _ok({"status": "sent", "timestamp": result.timestamp})
+            return _sent(result)
 
         elif name == "list_attachments":
             return _ok(await asyncio.to_thread(client.list_attachments))
@@ -2523,7 +2660,7 @@ async def call_tool(
                 group_id=arguments.get("group_id"),
                 allow_replies=arguments.get("allow_replies", True),
             )
-            return _ok({"status": "posted", "timestamp": result.timestamp})
+            return _sent(result, "posted", files=result.files)
 
         elif name == "receive_messages":
             await client._ensure_caches()
@@ -2636,9 +2773,9 @@ async def call_tool(
                 caption=arguments.get("caption", ""),
                 view_once=arguments.get("view_once", False),
                 username=arguments.get("username"),
-                **_send_options(arguments),
+                **_send_options(arguments, name),
             )
-            return _ok({"status": "sent", "timestamp": result.timestamp, "files": result.files})
+            return _sent(result, files=result.files)
 
         elif name == "send_group_attachment":
             try:
@@ -2652,9 +2789,9 @@ async def call_tool(
                 path_arg,
                 caption=arguments.get("caption", ""),
                 view_once=arguments.get("view_once", False),
-                **_send_options(arguments),
+                **_send_options(arguments, name),
             )
-            return _ok({"status": "sent", "timestamp": result.timestamp, "files": result.files})
+            return _sent(result, files=result.files)
 
         elif name == "react_to_message":
             await client.react_to_message(
@@ -2697,16 +2834,7 @@ async def call_tool(
             return _ok({"status": "removed", "number": arguments["number"]})
 
         elif name == "update_profile":
-            await client.update_profile(
-                name=arguments.get("name"),
-                about=arguments.get("about"),
-                avatar_path=arguments.get("avatar_path"),
-                remove_avatar=arguments.get("remove_avatar", False),
-                given_name=arguments.get("given_name"),
-                family_name=arguments.get("family_name"),
-                about_emoji=arguments.get("about_emoji"),
-                mobilecoin_address=arguments.get("mobilecoin_address"),
-            )
+            await client.update_profile(**_profile_kwargs(arguments))
             return _ok({"status": "profile updated"})
 
         elif name == "create_group":
@@ -2814,26 +2942,7 @@ async def call_tool(
             return _ok({"status": "contact updated", "number": arguments["number"], "name": arguments.get("name")})
 
         elif name == "update_group":
-            await client.update_group(
-                arguments["group_id"],
-                name=arguments.get("name"),
-                description=arguments.get("description"),
-                add_members=arguments.get("add_members"),
-                remove_members=arguments.get("remove_members"),
-                expiration_seconds=arguments.get("expiration_seconds"),
-                add_admins=arguments.get("add_admins"),
-                remove_admins=arguments.get("remove_admins"),
-                link_mode=arguments.get("link_mode"),
-                avatar_path=arguments.get("avatar"),
-                ban_members=arguments.get("ban_members"),
-                unban_members=arguments.get("unban_members"),
-                reset_link=arguments.get("reset_link") is True,
-                permission_add_member=arguments.get("permission_add_member"),
-                permission_edit_details=arguments.get("permission_edit_details"),
-                permission_send_messages=arguments.get("permission_send_messages"),
-                member_label=arguments.get("member_label"),
-                member_label_emoji=arguments.get("member_label_emoji"),
-            )
+            await client.update_group(arguments["group_id"], **_group_kwargs(arguments))
             return _ok({"status": "group updated", "group_id": arguments["group_id"]})
 
         elif name == "leave_group":
@@ -2994,17 +3103,14 @@ async def call_tool(
         elif name == "create_poll":
             if not arguments.get("recipient") and not arguments.get("group_id"):
                 return _err("Either recipient or group_id is required")
-            options = arguments.get("options", [])
-            if len(options) < 2:
-                return _err("Poll requires at least 2 options")
             result = await client.create_poll(
                 question=arguments["question"],
-                options=options,
+                options=arguments["options"],
                 recipient=arguments.get("recipient"),
                 group_id=arguments.get("group_id"),
                 multi_select=arguments.get("multi_select", False),
             )
-            return _ok({"status": "poll created", "timestamp": result.timestamp})
+            return _sent(result, "poll created", question=arguments["question"], options=arguments["options"])
 
         elif name == "vote_poll":
             if not arguments.get("recipient") and not arguments.get("group_id"):

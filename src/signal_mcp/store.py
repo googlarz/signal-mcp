@@ -829,11 +829,12 @@ def claim_scheduled_message(row_id: int) -> bool:
         return cur.rowcount == 1
 
 
-def fail_stale_scheduled_claims() -> list[dict]:
+def fail_stale_scheduled_claims(skip_ids=()) -> list[dict]:
     """Mark jobs whose sender died mid-send as failed. Returns [{"id", "error"}] for them.
 
     They never go back to pending: the dead process may have sent the message before it
-    could record that, so a retry could deliver it twice.
+    could record that, so a retry could deliver it twice. skip_ids: jobs this process knows
+    were sent (only the record of it failed); they are left alone.
     """
     init_db()
     cutoff = int(time.time()) - _STALE_CLAIM_SECONDS
@@ -843,7 +844,7 @@ def fail_stale_scheduled_claims() -> list[dict]:
     failed = []
     with _db() as conn:
         ids = [r["id"] for r in conn.execute(
-            f"SELECT id FROM scheduled_messages WHERE {stale}", (cutoff,))]
+            f"SELECT id FROM scheduled_messages WHERE {stale}", (cutoff,)) if r["id"] not in skip_ids]
         for row_id in ids:
             cur = conn.execute(
                 "UPDATE scheduled_messages SET status = 'failed', error = ?"

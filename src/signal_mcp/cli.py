@@ -84,9 +84,20 @@ class _WatchScheduler:
         self._notice = None
         for r in await self._client.process_scheduled_messages():
             if r["status"] == "sent":
-                self._log(f"sent scheduled message id={r['id']}")
+                self._log(f"sent scheduled message id={r['id']}" + (f" ({r['warning']})" if r.get("warning") else ""))
             else:
                 self._log(f"scheduled message id={r['id']} failed: {r['error']}")
+
+
+def _echo_sent(label: str, result) -> None:
+    """Say what happened to a send: the timestamp only if signal-cli gave one, and any warning."""
+    if result.confirmed:
+        click.echo(f"{label} (timestamp: {result.timestamp})")
+    else:
+        click.echo(f"{label} (delivery not confirmed: signal-cli gave no timestamp; "
+                   "check the conversation before sending again)")
+    if result.warning:
+        click.echo(f"Warning: {result.warning}", err=True)
 
 
 @click.group()
@@ -127,7 +138,7 @@ def send(recipient: str, message: str, formatting: bool, **options):
                 result = await client.send_message(recipient, message, formatting=formatting, **options)
             else:
                 result = await client.send_message(None, message, username=recipient, formatting=formatting, **options)
-            click.echo(f"Sent (timestamp: {result.timestamp})")
+            _echo_sent("Sent", result)
     try:
         run(_run())
     except SignalError as e:
@@ -149,7 +160,7 @@ def send_group(group_id: str, message: str, formatting: bool, **options):
         async with SignalClient() as client:
             await client.ensure_daemon()
             result = await client.send_group_message(group_id, message, formatting=formatting, **options)
-            click.echo(f"Sent (timestamp: {result.timestamp})")
+            _echo_sent("Sent", result)
     try:
         run(_run())
     except SignalError as e:
@@ -417,7 +428,7 @@ def note(message: str):
         async with SignalClient() as client:
             await client.ensure_daemon()
             result = await client.send_note_to_self(message)
-            click.echo(f"Note saved (timestamp: {result.timestamp})")
+            _echo_sent("Note saved", result)
     try:
         run(_run())
     except SignalError as e:
@@ -437,7 +448,7 @@ def story(path: str, group_id: str | None, no_replies: bool):
         async with SignalClient() as client:
             await client.ensure_daemon()
             result = await client.send_story(path, group_id=group_id, allow_replies=not no_replies)
-            click.echo(f"Story posted (timestamp: {result.timestamp})")
+            _echo_sent("Story posted", result)
     try:
         run(_run())
     except SignalError as e:
@@ -1285,7 +1296,10 @@ def run_scheduled():
                 return
             for r in results:
                 if r["status"] == "sent":
-                    click.echo(f"  Sent  id={r['id']} (ts={r['timestamp']})")
+                    when = f"ts={r['timestamp']}" if "timestamp" in r else "delivery not confirmed"
+                    click.echo(f"  Sent  id={r['id']} ({when})")
+                    if r.get("warning"):
+                        click.echo(f"        Warning: {r['warning']}", err=True)
                 else:
                     click.echo(f"  Failed id={r['id']}: {r['error']}", err=True)
     try:

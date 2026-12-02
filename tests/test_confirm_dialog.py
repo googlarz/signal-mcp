@@ -22,7 +22,7 @@ import signal_mcp.server as server
 import signal_mcp.store as store
 
 MODES = ["legacy", "auto"]
-SEND = {"recipient": "+491", "message": "hi"}
+SEND = {"recipient": "+4915100000001", "message": "hi"}
 APPROVE = (0, b"Approve\tfalse\n", b"")
 CANCELLED = (1, b"", b"0:1: execution error: User canceled. (-128)\n")
 
@@ -40,8 +40,8 @@ def fake(monkeypatch, tmp_path):
     server._pending_approvals.clear()
     client = client_mod.SignalClient(account="+10000000000")
     client.ensure_daemon = AsyncMock()
-    client.send_message = AsyncMock(return_value=MagicMock(timestamp=1, recipient="+491"))
-    client.send_attachment = AsyncMock(return_value=MagicMock(timestamp=1, recipient="+491"))
+    client.send_message = AsyncMock(return_value=MagicMock(timestamp=1, recipient="+4915100000001"))
+    client.send_attachment = AsyncMock(return_value=MagicMock(timestamp=1, recipient="+4915100000001"))
     client.process_scheduled_messages = AsyncMock(return_value=[])
     client.upload_sticker_pack = AsyncMock(return_value="https://signal.art/addstickers/#x")
     monkeypatch.setattr(server, "_client", client)
@@ -134,14 +134,14 @@ async def test_approve_in_the_dialog_sends_once(fake, dialog, mode):
     (argv, kwargs), = dialog.calls
     assert argv[:5] == ("/usr/bin/osascript", "-e", mac_dialog.SCRIPT, mac_dialog.TITLE, str(mac_dialog.SECONDS))
     assert len(argv) == 6
-    assert argv[5] == "Approve this Signal action?\nTool: send_message\nTo: recipient: +491\nText: hi"
+    assert argv[5] == "Approve this Signal action?\nTool: send_message\nTo: recipient: +4915100000001\nText: hi"
     # the server's stdin is the MCP connection
     assert kwargs["stdin"] == asyncio.subprocess.DEVNULL
 
 
 async def test_message_text_is_an_argument_never_script_source(fake, dialog):
     hostile = '" & (do shell script "id") & "'
-    await _run(arguments={"recipient": "+491", "message": hostile})
+    await _run(arguments={"recipient": "+4915100000001", "message": hostile})
     (argv, _), = dialog.calls
     assert hostile in argv[5]
     assert argv[2] == mac_dialog.SCRIPT and "do shell script" not in mac_dialog.SCRIPT
@@ -226,7 +226,7 @@ async def test_confirm_off_never_shows_a_dialog(fake, dialog, monkeypatch):
 
 async def test_undeclared_arguments_are_refused_before_the_dialog(fake, dialog):
     result = await _run(arguments=SEND | {"Text": "forged"})
-    assert result.is_error and "Unknown argument" in result.content[0].text
+    assert result.is_error and "unknown argument" in result.content[0].text
     assert dialog.calls == []
 
 
@@ -331,7 +331,7 @@ def test_polish_text_counts_like_latin():
 
 @pytest.mark.parametrize("message", ["x" * 5000, "a\n" * 40, "漢" * 600], ids=["long", "lines", "wide"])
 async def test_too_long_to_show_is_refused_not_truncated(fake, dialog, message):
-    result = await _run(arguments={"recipient": "+491", "message": message})
+    result = await _run(arguments={"recipient": "+4915100000001", "message": message})
     text = result.content[0].text
     assert result.is_error and "too long" in text and "nothing was sent" in text
     assert dialog.calls == []
@@ -342,7 +342,7 @@ async def test_long_text_still_goes_to_a_client_that_can_elicit(fake, dialog):
     async def elicit(ctx, params):
         return types.ElicitResult(action="accept", content={"approve": True})
 
-    result = await _run(arguments={"recipient": "+491", "message": "x" * 5000}, callback=elicit)
+    result = await _run(arguments={"recipient": "+4915100000001", "message": "x" * 5000}, callback=elicit)
     assert not result.is_error
     assert dialog.calls == []
 
@@ -359,13 +359,13 @@ async def test_attachment_changed_while_the_dialog_is_open_is_refused(fake, dial
         os.utime(attachment, ns=(1_000_000_000, 1_000_000_000))
 
     dialog.before = tamper
-    result = await _run(name="send_attachment", arguments={"recipient": "+491", "path": str(attachment)})
+    result = await _run(name="send_attachment", arguments={"recipient": "+4915100000001", "path": str(attachment)})
     assert result.is_error and "changed" in result.content[0].text
     fake.send_attachment.assert_not_awaited()
 
 
 async def test_scheduled_run_sends_only_the_jobs_in_the_dialog(fake, dialog):
-    first = store.add_scheduled_message("first", datetime(2000, 1, 1), recipient="+491")
+    first = store.add_scheduled_message("first", datetime(2000, 1, 1), recipient="+4915100000001")
     dialog.before = lambda: store.add_scheduled_message("second", datetime(2000, 1, 2), recipient="+492")
     result = await _run(name="run_scheduled_messages", arguments={})
     assert not result.is_error, result.content[0].text
@@ -460,7 +460,7 @@ def test_padding_and_stacked_marks(message, ok):
 
 
 async def test_padded_message_is_refused_by_the_dialog(fake, dialog):
-    result = await _run(arguments={"recipient": "+491", "message": "hi" + " " * 60 + "To: x"})
+    result = await _run(arguments={"recipient": "+4915100000001", "message": "hi" + " " * 60 + "To: x"})
     assert result.is_error and "nothing was sent" in result.content[0].text
     assert dialog.calls == []
 
