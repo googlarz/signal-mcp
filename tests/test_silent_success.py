@@ -729,6 +729,15 @@ async def test_null_for_an_undeclared_name_is_still_refused():
 
 # ── review: a failed bookkeeping write never means "failed" or "send again" ──
 
+def _age_claims():
+    with _store_mod._db() as conn:
+        conn.execute("UPDATE scheduled_messages SET claimed_at = 0")
+
+
+def _job_status(job_id):
+    return next(j for j in _store_mod.list_scheduled_messages(include_done=True) if j["id"] == job_id)["status"]
+
+
 @respx.mock
 @pytest.mark.asyncio
 async def test_job_stays_unresent_when_it_cannot_be_marked_sent(monkeypatch, reset_client):
@@ -753,6 +762,11 @@ async def test_job_stays_unresent_when_it_cannot_be_marked_sent(monkeypatch, res
     assert jobs[first] != "failed" and jobs[second] == "sent"
     again = await reset_client.process_scheduled_messages()
     assert route.call_count == 2 and all(r["id"] != first for r in again)
+    # the 15-minute sweep must not turn a delivered job into a failed one either
+    _age_claims()
+    await reset_client.process_scheduled_messages()
+    assert _job_status(first) == "sending"
+    assert route.call_count == 2
 
 
 @respx.mock
@@ -769,3 +783,125 @@ async def test_a_failing_failure_mark_does_not_skip_later_jobs(monkeypatch, rese
     monkeypatch.setattr(_store_mod, "mark_scheduled_failed", boom)
     results = await reset_client.process_scheduled_messages()
     assert [r["status"] for r in results] == ["failed", "sent"] and results[1]["id"] == second
+
+
+# ── second review ────────────────────────────────────────────────────────────
+
+def _break_mark(monkeypatch, job_id):
+    real = _store_mod.mark_scheduled_sent
+
+    def flaky(row_id):
+        if row_id == job_id:
+            raise RuntimeError("database is locked")
+        real(row_id)
+
+    monkeypatch.setattr(_store_mod, "mark_scheduled_sent", flaky)
+    return real
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_unmarked_sent_job_is_marked_sent_on_the_next_run_before_the_sweep(monkeypatch, reset_client):
+    route = respx.post(DAEMON_URL).mock(return_value=reply({"timestamp": 5}))
+    job = _store_mod.add_scheduled_message("one", datetime.now() - timedelta(minutes=1), recipient=DM)
+    real = _break_mark(monkeypatch, job)
+    await reset_client.process_scheduled_messages()
+    monkeypatch.setattr(_store_mod, "mark_scheduled_sent", real)  # the database recovers
+    _age_claims()
+    await reset_client.process_scheduled_messages()
+    assert _job_status(job) == "sent"
+    assert route.call_count == 1
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_sweep_skips_a_job_known_to_be_sent_even_if_it_still_cannot_be_marked(monkeypatch, reset_client):
+    route = respx.post(DAEMON_URL).mock(return_value=reply({"timestamp": 5}))
+    job = _store_mod.add_scheduled_message("one", datetime.now() - timedelta(minutes=1), recipient=DM)
+    _break_mark(monkeypatch, job)
+    await reset_client.process_scheduled_messages()
+    _age_claims()
+    results = await reset_client.process_scheduled_messages()
+    assert _job_status(job) == "sending" and route.call_count == 1
+    assert all(r["status"] != "failed" for r in results)
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_a_failing_claim_does_not_lose_results_already_collected(monkeypatch, reset_client):
+    respx.post(DAEMON_URL).mock(return_value=reply({"timestamp": 5}))
+    first = _store_mod.add_scheduled_message("one", datetime.now() - timedelta(minutes=2), recipient=DM)
+    second = _store_mod.add_scheduled_message("two", datetime.now() - timedelta(minutes=1), recipient=DM)
+    real = _store_mod.claim_scheduled_message
+
+    def claim(row_id):
+        if row_id == second:
+            raise RuntimeError("database is locked")
+        return real(row_id)
+
+    monkeypatch.setattr(_store_mod, "claim_scheduled_message", claim)
+    results = await reset_client.process_scheduled_messages()
+    assert [(r["id"], r["status"]) for r in results] == [(first, "sent"), (second, "failed")]
+    assert "not sent" in results[1]["error"] and _job_status(second) == "pending"
+
+
+# ── second review: group creation and wording ────────────────────────────────
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_create_group_where_every_member_fails_says_the_group_may_exist():
+    failed = {"groupId": "NEW==", "results": [{"recipientAddress": {"number": DM}, "type": "UNREGISTERED_FAILURE"}]}
+    respx.post(DAEMON_URL).mock(return_value=reply(failed))
+    text = await run("create_group", {"name": "g", "members": [DM]})
+    assert text.startswith("Error:") and "may already have been created" in text
+    assert "list_groups" in text and "NEW==" in text
+
+
+@respx.mock
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name,arguments", [
+    ("create_group", {"name": "g", "members": [DM]}),
+    ("leave_group", {"group_id": GROUP}),
+    ("send_read_receipt", {"sender": DM, "timestamps": [1]}),
+])
+async def test_server_error_on_a_non_message_call_does_not_talk_about_messages(name, arguments):
+    respx.post(DAEMON_URL).mock(return_value=httpx.Response(500, content=b"boom"))
+    text = await run(name, arguments)
+    assert "may have been applied" in text and "delivered twice" not in text and "message" not in text.lower()
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_timeout_on_a_message_still_warns_about_a_duplicate():
+    respx.post(DAEMON_URL).mock(side_effect=httpx.ReadTimeout("slow"))
+    text = await run("send_message", {"recipient": DM, "message": "m"})
+    assert "delivered twice" in text
+
+
+# ── second review: malformed mentions ────────────────────────────────────────
+
+@respx.mock
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mentions,missing", [
+    ([{"start": 0, "author": DM}], "length"),
+    ([{"length": 2, "author": DM}], "start"),
+    ([{"start": 0, "length": 2}], "author"),
+    (["@bob"], "start"),
+    ([{"start": "0", "length": 2, "author": DM}], "start"),
+])
+async def test_malformed_mentions_name_the_missing_key(mentions, missing):
+    route = respx.post(DAEMON_URL).mock(return_value=reply({"timestamp": 5}))
+    text = await run("send_group_message", {"group_id": GROUP, "message": "hi @bob", "mentions": mentions})
+    assert not route.called
+    assert text.startswith("Error:") and missing in text and "Unexpected error" not in text
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_malformed_quote_mentions_are_refused():
+    route = respx.post(DAEMON_URL).mock(return_value=reply({"timestamp": 5}))
+    text = await run("send_message", {
+        "recipient": DM, "message": "m", "quote_author": DM, "quote_timestamp": 3,
+        "quote_mentions": [{"start": 0, "author": DM}],
+    })
+    assert not route.called and "length" in text

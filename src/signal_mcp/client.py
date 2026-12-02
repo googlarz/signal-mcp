@@ -50,6 +50,14 @@ class SignalCliNotFoundError(SignalError):
     """The signal-cli executable isn't on PATH; retrying won't help."""
 
 
+class RecipientFailureError(SignalError):
+    """signal-cli reported a failure for every recipient."""
+
+    def __init__(self, message: str, result):
+        super().__init__(message)
+        self.result = result
+
+
 class PartialDeliveryError(SignalError):
     """signal-cli delivered to some recipients and failed for others: what went out stays out."""
 
@@ -190,11 +198,29 @@ def check_send_options(
         if values and len(values) != file_count:
             raise SignalError(f"{name} has {len(values)} entries but {file_count} file(s) "
                               "are sent; give one per file (use '' to skip one)")
+    check_mentions(quote_mentions, "quote_mentions")
     if quote_author and quote_timestamp:
         for spec in quote_attachments or []:
             _quote_attachment(spec)
     if preview_url and preview_image:
         _checked_send_path(preview_image)
+
+
+def check_mentions(mentions, name: str = "mentions") -> None:
+    """Each mention needs integer start and length and an author, or signal-cli's string cannot be built."""
+    if mentions is None:
+        return
+    if not isinstance(mentions, list):
+        raise SignalError(f"{name} must be a list of {{start, length, author}}")
+    for number, mention in enumerate(mentions, 1):
+        if not isinstance(mention, dict):
+            raise SignalError(f"{name} #{number} must be {{start, length, author}}, not {mention!r}")
+        for key in ("start", "length"):
+            value = mention.get(key)
+            if not (isinstance(value, int) and not isinstance(value, bool) and value >= 0):
+                raise SignalError(f"{name} #{number}: {key} is missing or not a whole number")
+        if not (isinstance(mention.get("author"), str) and mention["author"]):
+            raise SignalError(f"{name} #{number}: author is missing")
 
 
 def check_end_session(message, options: dict) -> None:
@@ -422,6 +448,15 @@ _DELIVERY_METHODS = frozenset({
 })
 _MAY_HAVE_SENT = (" The message may have been sent anyway: check the conversation "
                   "before retrying, or it could be delivered twice.")
+_MAY_HAVE_APPLIED = " It may have been applied anyway: check before retrying."
+_NEW_CONTENT_METHODS = frozenset({"send", "sendStory", "sendPollCreate"})  # a retry would duplicate a message
+
+
+def _uncertain(method: str) -> str:
+    """What to add to an error after which a delivery method may or may not have taken effect."""
+    if method not in _DELIVERY_METHODS:
+        return ""
+    return _MAY_HAVE_SENT if method in _NEW_CONTENT_METHODS else _MAY_HAVE_APPLIED
 _UPLOAD_PARAMS = ("attachment", "previewImage", "quoteAttachment")
 _UPLOAD_TIMEOUT = 300.0  # signal-cli answers only after the upload has finished
 
@@ -589,6 +624,7 @@ class SignalClient:
         self._daemon_lock = asyncio.Lock()      # single-flight guard for ensure_daemon
         self._background_tasks: list[asyncio.Task] = []
         self._rate_limiter = _RateLimiter(rate=20, per=60.0)  # 20 sends/minute
+        self._sent_unmarked: set[int] = set()  # scheduled jobs that went out but could not be marked sent
 
     @property
     def account(self) -> str:
@@ -780,13 +816,11 @@ class SignalClient:
                         httpx.DecodingError) as e:
                     # the request may already have reached signal-cli, so never retry it here
                     msg = f"The connection to signal-cli broke during '{method}' ({type(e).__name__})."
-                    if method in _DELIVERY_METHODS:
-                        msg += _MAY_HAVE_SENT
-                    raise SignalError(msg) from e
+                    raise SignalError(msg + _uncertain(method)) from e
                 except httpx.HTTPStatusError as e:
                     msg = f"signal-cli error: {_enhance_error(str(e))}"
-                    if method in _DELIVERY_METHODS and e.response.status_code >= 500:
-                        msg += _MAY_HAVE_SENT  # it may have failed only after sending
+                    if e.response.status_code >= 500:
+                        msg += _uncertain(method)  # it may have failed only after taking effect
                     raise SignalError(msg) from e
             else:
                 raise SignalError("signal-cli daemon not running. Run: signal-mcp daemon")
@@ -798,7 +832,7 @@ class SignalClient:
         if not isinstance(body, dict):
             # HTTP 200 without a JSON-RPC answer: whether it was delivered is unknown
             msg = f"signal-cli answered '{method}' with something that is not a JSON-RPC reply."
-            raise SignalError(msg + (_MAY_HAVE_SENT if method in _DELIVERY_METHODS else ""))
+            raise SignalError(msg + _uncertain(method))
         if "error" in body:
             error = body["error"]
             raw = error.get("message", str(error)) if isinstance(error, dict) else str(error)
@@ -806,8 +840,8 @@ class SignalClient:
         result = body.get("result", {})
         failures = _find_rpc_failures(result)
         if failures:
-            raise _partial_delivery(method, result, failures) or SignalError(
-                f"signal-cli reported recipient failure(s) for {method}: {failures}")
+            raise _partial_delivery(method, result, failures) or RecipientFailureError(
+                f"signal-cli reported recipient failure(s) for {method}: {failures}", result)
         return result
 
     # ── Messaging ─────────────────────────────────────────────────────────────
@@ -949,6 +983,7 @@ class SignalClient:
         formatting: bool = False,
         **options,
     ) -> SendResult:
+        check_mentions(mentions)
         await self._rate_limiter.acquire()
         if formatting:
             # Mention offsets were computed against the text as written (markers
@@ -1703,6 +1738,11 @@ class SignalClient:
             raise PartialDeliveryError(
                 f"The group was created{f' (group_id {group})' if group else ''}: do not create it again. {e}",
                 e.result) from e
+        except RecipientFailureError as e:
+            group = e.result.get("groupId") if isinstance(e.result, dict) else None
+            raise SignalError(
+                f"The group may already have been created{f' (group_id {group})' if group else ''}: check "
+                f"list_groups before creating it again. {e}") from e
         if not isinstance(result, dict):
             raise SignalError(f"updateGroup returned unexpected result: {result!r}")
         return result
@@ -2275,6 +2315,25 @@ class SignalClient:
 
     # ── Scheduled messages ────────────────────────────────────────────────────
 
+    async def _mark_unmarked_sent(self) -> bool:
+        """Write down the scheduled jobs that went out but are not yet marked sent. True once none is left.
+
+        A job that went out is never marked failed and never sent again; if the record cannot be written it
+        stays claimed ("sending"), and this process keeps it away from the stale-claim sweep."""
+        for job_id in sorted(self._sent_unmarked):
+            for attempt in range(3):
+                try:
+                    await asyncio.to_thread(_store.mark_scheduled_sent, job_id)
+                except Exception as e:
+                    if attempt == 2:
+                        logger.error("scheduled message %s was sent but could not be marked sent: %s", job_id, e)
+                    else:
+                        await asyncio.sleep(0.05)
+                else:
+                    self._sent_unmarked.discard(job_id)
+                    break
+        return not self._sent_unmarked
+
     async def process_scheduled_messages(self, ids: list[int] | None = None) -> list[dict]:
         """Send any scheduled messages that are due now. Returns list of results.
 
@@ -2285,7 +2344,8 @@ class SignalClient:
         from datetime import datetime as _dt
         from . import store as _store
 
-        stale = await asyncio.to_thread(_store.fail_stale_scheduled_claims)
+        await self._mark_unmarked_sent()
+        stale = await asyncio.to_thread(_store.fail_stale_scheduled_claims, self._sent_unmarked)
         due = await asyncio.to_thread(_store.get_pending_scheduled, now=_dt.now())
         results = []
         if ids is None:
@@ -2294,8 +2354,14 @@ class SignalClient:
             wanted = set(ids)
             due = [job for job in due if job["id"] in wanted]
         for job in due:
-            if not await asyncio.to_thread(_store.claim_scheduled_message, job["id"]):
-                continue  # another process took it, or it was cancelled meanwhile
+            try:
+                if not await asyncio.to_thread(_store.claim_scheduled_message, job["id"]):
+                    continue  # another process took it, or it was cancelled meanwhile
+            except Exception as claim_error:  # nothing was sent for this job; keep the results so far
+                logger.error("scheduled message %s could not be claimed: %s", job["id"], claim_error)
+                results.append({"id": job["id"], "status": "failed", "error": (
+                    f"Could not be started ({claim_error}); it was not sent and is still pending.")})
+                continue
             try:
                 if job["group_id"] and job["recipient"]:  # rows from before this was refused
                     raise SignalError("Scheduled with both recipient and group_id; give one, not both. "
@@ -2315,12 +2381,8 @@ class SignalClient:
                 continue
             entry = {"id": job["id"], "status": "sent"} | (
                 {"timestamp": result.timestamp} if result.confirmed else {"delivery_confirmed": False})
-            try:
-                await asyncio.to_thread(_store.mark_scheduled_sent, job["id"])
-            except Exception as mark_error:
-                # It went out. Never mark it failed and never send it again: it stays claimed ("sending").
-                logger.error("scheduled message %s was sent but could not be marked sent: %s",
-                             job["id"], mark_error)
+            self._sent_unmarked.add(job["id"])  # until the record is written, the sweep must not fail it
+            if not await self._mark_unmarked_sent():
                 entry["warning"] = ("Sent, but the job could not be marked as sent in the local store; "
                                     "it will not be sent again.")
             results.append(entry)

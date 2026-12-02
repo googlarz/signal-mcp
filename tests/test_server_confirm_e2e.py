@@ -319,7 +319,10 @@ _HONEST_STARTS = ("Approve this", "Tool: ", "To: ", "mentions: ", "quote_text_st
     ("create_group", {"name": _FORGED, "members": [_FORGED, {_FORGED: _FORGED}]}),
 ])
 async def test_nested_values_cannot_forge_preview_lines(fake, mode, name, arguments, monkeypatch):
-    monkeypatch.setattr(server, "_precheck", lambda *_: None)  # the preview itself is under test
+    """These arguments are malformed on purpose, and `_precheck` would refuse them before any prompt. It is
+    switched off here so that the preview itself is what is tested: whatever reaches it must not be able to
+    forge a line, so every line starts honestly and there is exactly one To: and one Tool: line."""
+    monkeypatch.setattr(server, "_precheck", lambda *_: None)
     asked = []
     await _run(mode, _answer("decline", asked=asked), name, arguments)
     (prompt,) = asked
@@ -425,7 +428,7 @@ _BOTH = {"recipient": REAL, "group_id": "grp=="}
     ("send_message", {"recipient": "bob", "message": "m"}, "E.164"),
     ("send_sticker", {"recipient": "bob", "pack_id": "a", "sticker_id": 1}, "E.164"),
     ("send_attachment", {"recipient": REAL, "path": "/tmp/gone-for-good.pdf"}, "gone-for-good"),
-    ("send_note_to_self", {"message": "m", "attachments": ""}, "Error"),
+    ("send_note_to_self", {"message": "m", "attachments": ""}, "Not a file path"),
     ("send_story", {"path": "/tmp/x.png", "group_id": ""}, "group_id"),
     ("update_group", {"group_id": "g=="}, "Nothing to change"),
     ("update_group", {"group_id": "g==", "add_members": [REAL], "remove_members": [REAL]}, "both"),
@@ -438,3 +441,34 @@ async def test_calls_the_client_would_refuse_are_refused_before_asking(real, mod
     assert result.is_error and needle in result.content[0].text, result.content[0].text
     assert asked == []
     real._rpc.assert_not_awaited()
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("name,arguments", [
+    ("send_message", {"username": 5, "message": "m"}),
+    ("send_message", {"recipient": REAL, "message": "m", "quote_author": REAL, "quote_timestamp": 3,
+                      "quote_attachments": [5]}),
+    ("update_profile", {"avatar_path": 5}),
+    ("update_group", {"group_id": "g==", "avatar": 5}),
+    ("send_group_message", {"group_id": "g==", "message": "hi", "mentions": [{"start": 0, "author": REAL}]}),
+    ("send_group_message", {"group_id": "g==", "message": "hi", "mentions": "bob"}),
+])
+async def test_wrongly_typed_arguments_are_a_tool_error_before_asking(real, mode, name, arguments):
+    asked = []
+    result = await _run(mode, _answer(asked=asked), name, arguments)
+    assert result.is_error and result.content[0].text.startswith("Error:")
+    assert asked == []
+    real._rpc.assert_not_awaited()
+
+
+@pytest.mark.parametrize("mode", MODES)
+async def test_options_a_tool_declares_can_be_approved_and_sent(real, mode, tmp_path):
+    attachment = tmp_path / "a.png"
+    attachment.write_bytes(b"png")
+    result = await _run(mode, _answer(), "send_attachment", {
+        "recipient": REAL, "path": str(attachment), "preview_url": "https://example.org",
+        "preview_title": "t", "story_author": REAL, "story_timestamp": 9,
+    })
+    assert not result.is_error, result.content[0].text
+    sent = real._rpc.await_args.args[1]
+    assert sent["previewUrl"] == "https://example.org" and sent["storyTimestamp"] == 9

@@ -34,7 +34,7 @@ from mcp.types import (
 
 from .client import (
     SignalClient, SignalError, _attachment_files, _direct_target, _one_conversation, _validate_e164,
-    check_edit_text, check_end_session, check_members, check_poll, check_send_options,
+    check_edit_text, check_end_session, check_members, check_mentions, check_poll, check_send_options,
     group_update_params, profile_params,
 )
 from .config import check_signal_cli_version, is_service_installed, lock_is_live
@@ -307,8 +307,10 @@ _SEND_OPTION_KEYS = tuple({
 })
 
 
-def _send_options(arguments: dict) -> dict:
-    return {k: arguments[k] for k in _SEND_OPTION_KEYS if k in arguments}
+def _send_options(arguments: dict, name: str) -> dict:
+    """The send options this tool declares; an option it does not declare is never read."""
+    declared = next(t for t in TOOLS if t.name == name).input_schema["properties"]
+    return {k: arguments[k] for k in _SEND_OPTION_KEYS if k in arguments and k in declared}
 
 
 TOOLS = [
@@ -408,7 +410,8 @@ TOOLS = [
             'thread a follow-up under an earlier note pass quote_author (your own number) + quote_timestamp (from a prior'
             ' send_note_to_self result); quote_message, quote_mentions, quote_text_styles, quote_attachments optionally '
             'shape the quote bubble. Link preview card: preview_url (must also appear in the text), preview_title (needed'
-            ' for the card to render), preview_description, preview_image (local file). no_urgent=true sends without a '
+            ' for the card to render), preview_description, preview_image (local file). attachment_dimensions and '
+            'attachment_blurhash: one entry per attached file, in order. no_urgent=true sends without a '
             'push notification; notify_self=true delivers a normal notifying message if you are among the recipients. '
             'Combine content in one call rather than several. Not idempotent; shares the 20-sends-per-minute rate limit. '
             'Saved to the local store. Returns {status, timestamp}, plus files [{name, bytes}] when files were attached: '
@@ -429,6 +432,7 @@ TOOLS = [
                 **_PREVIEW_PROPS,
                 **_DELIVERY_PROPS,
                 **_VOICE_NOTE_PROPS,
+                **_ATTACHMENT_META_PROPS,
             },
             "required": ["message"],
         },
@@ -601,7 +605,9 @@ TOOLS = [
             'Reply/quote: quote_author (E.164) + quote_timestamp (ms) of the original; quote_message (quoted text; '
             'default: looked up in the local store), quote_mentions ({start, length, author}), quote_text_styles '
             "('start:length:STYLE') and quote_attachments ('contentType[:filename[:previewFile]]') only shape the quote "
-            'bubble. no_urgent=true sends without a push notification; notify_self=true delivers a normal notifying '
+            'bubble. Link preview card: preview_url (must also appear in the caption), preview_title, preview_description, '
+            'preview_image (local file). Story reply: story_author (E.164) + story_timestamp (ms), both or neither. '
+            'no_urgent=true sends without a push notification; notify_self=true delivers a normal notifying '
             "message if you are among the recipients. Contacts Signal's servers; not idempotent (repeating sends a "
             'duplicate); sends share a 20-per-minute rate limit (calls wait rather than fail). Saved to the local store '
             '(caption as body). Returns {status, timestamp}.'
@@ -618,6 +624,8 @@ TOOLS = [
                 **_VOICE_NOTE_PROPS,
                 **_ATTACHMENT_META_PROPS,
                 **_QUOTE_PROPS,
+                **_PREVIEW_PROPS,
+                **_STORY_REPLY_PROPS,
                 **_DELIVERY_PROPS,
             },
         },
@@ -634,7 +642,9 @@ TOOLS = [
             ' as a voice note. attachment_dimensions (WIDTHxHEIGHT per file, in order) and attachment_blurhash (BlurHash per file, in order) give clients a size and a preview before download; an empty string skips a file. Reply/quote: quote_author (E.164) + quote_timestamp (ms) of the original; quote_message '
             '(quoted text; default: looked up in the local store), quote_mentions ({start, length, author}), '
             "quote_text_styles ('start:length:STYLE') and quote_attachments ('contentType[:filename[:previewFile]]') only"
-            ' shape the quote bubble. no_urgent=true sends without a push notification; notify_self=true delivers a '
+            ' shape the quote bubble. Link preview card: preview_url (must also appear in the caption), preview_title, '
+            'preview_description, preview_image (local file). Story reply: story_author (E.164) + story_timestamp (ms), '
+            'both or neither. no_urgent=true sends without a push notification; notify_self=true delivers a '
             "normal notifying message if you are among the recipients. Contacts Signal's servers; not idempotent "
             '(repeating sends a duplicate); sends share a 20-per-minute rate limit (calls wait rather than fail). Saved '
             'to the local store (caption as body). Returns {status, timestamp}.'
@@ -650,6 +660,8 @@ TOOLS = [
                 **_VOICE_NOTE_PROPS,
                 **_ATTACHMENT_META_PROPS,
                 **_QUOTE_PROPS,
+                **_PREVIEW_PROPS,
+                **_STORY_REPLY_PROPS,
                 **_DELIVERY_PROPS,
             },
             "required": ["group_id"],
@@ -2335,7 +2347,7 @@ def _profile_kwargs(arguments: dict) -> dict:
 def _precheck(name: str, arguments: dict) -> None:
     """The argument checks the client makes before sending, run before a human is asked to approve,
     so nobody approves a call that then fails. Raises SignalError (or ValueError) with the reason."""
-    a, options = arguments, _send_options(arguments)
+    a, options = arguments, _send_options(arguments, name)
     if name == "send_message":
         _direct_target(a.get("recipient"), a.get("username"))
         if a.get("end_session"):
@@ -2343,6 +2355,7 @@ def _precheck(name: str, arguments: dict) -> None:
         else:
             check_send_options(0, **options)
     elif name == "send_group_message":
+        check_mentions(a.get("mentions"))
         check_send_options(0, **options)
     elif name == "send_note_to_self":
         attachments = a.get("attachments")
@@ -2572,6 +2585,8 @@ async def call_tool(
             _precheck(name, arguments)
         except (SignalError, ValueError) as e:
             return _err(str(e))
+        except Exception as e:  # a wrongly typed argument: fail closed, as an error the caller can read
+            return _err(f"Invalid arguments ({type(e).__name__}: {e}); nothing was sent or changed.")
         verdict = await _confirm_send(ctx, name, arguments, due, params)
         if isinstance(verdict, InputRequiredResult):
             return verdict
@@ -2590,7 +2605,7 @@ async def call_tool(
                 username=arguments.get("username"),
                 end_session=arguments.get("end_session", False),
                 formatting=bool(arguments.get("formatting", False)),
-                **_send_options(arguments),
+                **_send_options(arguments, name),
             )
             return _sent(result, recipient=result.recipient)
 
@@ -2599,7 +2614,7 @@ async def call_tool(
                 arguments["group_id"], arguments["message"],
                 mentions=arguments.get("mentions"),
                 formatting=bool(arguments.get("formatting", False)),
-                **_send_options(arguments),
+                **_send_options(arguments, name),
             )
             return _sent(result, group_id=result.recipient)
 
@@ -2607,7 +2622,7 @@ async def call_tool(
             result = await client.send_note_to_self(
                 arguments["message"],
                 attachments=arguments.get("attachments"),
-                **_send_options(arguments),
+                **_send_options(arguments, name),
             )
             return _sent(result, **({"files": result.files} if result.files else {}))
 
@@ -2758,7 +2773,7 @@ async def call_tool(
                 caption=arguments.get("caption", ""),
                 view_once=arguments.get("view_once", False),
                 username=arguments.get("username"),
-                **_send_options(arguments),
+                **_send_options(arguments, name),
             )
             return _sent(result, files=result.files)
 
@@ -2774,7 +2789,7 @@ async def call_tool(
                 path_arg,
                 caption=arguments.get("caption", ""),
                 view_once=arguments.get("view_once", False),
-                **_send_options(arguments),
+                **_send_options(arguments, name),
             )
             return _sent(result, files=result.files)
 
