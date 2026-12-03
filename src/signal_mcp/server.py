@@ -2308,6 +2308,70 @@ def _bad_arguments(name: str, arguments: dict) -> str | None:
     return None
 
 
+# Deleting tools: a blank number must not quietly become the default
+_NO_BLANK_NUMBERS = {"prune_store"}
+# Tools whose numbers (seconds to wait, messages to take, days to keep) must be whole: the smallest
+# value each accepts, and what did not happen otherwise
+_WHOLE_NUMBERS = {
+    "receive_messages": (0, "received"), "receive_direct": (0, "received"), "prune_store": (1, "deleted"),
+}
+# Arrays of integers, with the smallest value each accepts (poll options count from 0)
+_INTEGER_LISTS = {"timestamps": 1, "votes": 0}
+
+
+def _whole(value) -> int | None:
+    """value as an integer if it states one exactly (5, 5.0, "5"), else None. True is not 1."""
+    if isinstance(value, bool) or (isinstance(value, float) and not value.is_integer()):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _whole_list(key: str, value, smallest: int) -> list[int]:
+    numbers = [_whole(item) for item in value] if isinstance(value, list) else []
+    if not numbers or any(n is None or n < smallest for n in numbers):
+        wanted = "positive whole numbers" if smallest else "whole numbers, 0 or higher"
+        raise ValueError(f"{key} must be a non-empty list of {wanted}; nothing was sent or changed.")
+    return numbers
+
+
+def _given_arguments(name: str, arguments: dict) -> dict:
+    """The arguments that were really given, numbers as numbers. null never counts, and neither does
+    empty text for a number (in a text argument it can be meant), except on a deleting tool. Raises
+    ValueError, naming the argument, for anything that is not the number or list of numbers asked for."""
+    declared = next(t for t in TOOLS if t.name == name).input_schema.get("properties", {})
+    given = {}
+    for key, value in arguments.items():
+        if value is None:
+            continue
+        kind = declared[key].get("type")
+        if kind == "array" and key in _INTEGER_LISTS:
+            value = _whole_list(key, value, _INTEGER_LISTS[key])
+        elif kind in ("integer", "number"):
+            wanted = "a whole number" if kind == "integer" else "a number"
+            invalid = ValueError(f"{key} must be {wanted}; nothing was sent or changed.")
+            if isinstance(value, (list, dict)):
+                raise invalid
+            if isinstance(value, str):
+                if not value.strip():
+                    if name in _NO_BLANK_NUMBERS:
+                        raise ValueError(f"{key} is blank; give a number or leave it out. Nothing was deleted.")
+                    continue
+                try:
+                    value = int(value) if kind == "integer" else float(value)
+                except ValueError:
+                    raise invalid from None
+            if name in _WHOLE_NUMBERS:
+                smallest, done = _WHOLE_NUMBERS[name]
+                value = _whole(value)
+                if value is None or value < smallest:
+                    raise ValueError(f"{key} must be a whole number, {smallest} or higher; nothing was {done}.")
+        given[key] = value
+    return given
+
+
 def _group_kwargs(arguments: dict) -> dict:
     """update_group's arguments as the client names them."""
     return dict(
@@ -2496,7 +2560,10 @@ async def call_tool(
     if problem := _bad_arguments(name, arguments):
         return _err(problem)
     # null means "not given": it must neither switch a default off nor pass for a value
-    arguments = {key: value for key, value in arguments.items() if value is not None}
+    try:
+        arguments = _given_arguments(name, arguments)
+    except ValueError as e:
+        return _err(str(e))
 
     client = get_client()  # noqa: F841 — used throughout the giant match below
 
@@ -2551,6 +2618,7 @@ async def call_tool(
             "finish_change_number":           ["number", "verification_code"],
             "submit_rate_limit_challenge":    ["challenge", "captcha"],
             "schedule_message":               ["message", "send_at"],
+            "cancel_scheduled_message":       ["job_id"],
         }
     if name in _REQUIRED:
         err = _require(arguments, *_REQUIRED[name])
@@ -3155,9 +3223,7 @@ async def call_tool(
             return _ok({"format": fmt, "data": _trim_export(fmt, data, limit)})
 
         elif name == "prune_store":
-            days = int(arguments.get("days", 180))
-            if days <= 0:
-                return _err("days must be a positive integer")
+            days = arguments.get("days", 180)  # already a whole number >= 1: _given_arguments
             count = await asyncio.to_thread(_store.prune_old_messages, days)
             return _ok({"deleted": count, "older_than_days": days})
 

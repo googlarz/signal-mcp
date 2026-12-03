@@ -267,6 +267,8 @@ def profile_params(
     if given_name is None:
         given_name = name
     if given_name is not None:
+        if not given_name.strip():
+            raise SignalError("Profile name cannot be empty; leave it out to keep the current one. Nothing was changed.")
         params["givenName"] = given_name
     if family_name is not None:
         params["familyName"] = family_name
