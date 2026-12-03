@@ -2,7 +2,7 @@
 
 All notable changes to signal-mcp are documented here.
 
-## [Unreleased]
+## [1.44.4] - 2026-12-03
 
 ### Fixed
 
