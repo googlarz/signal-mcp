@@ -608,6 +608,33 @@ def _resolve_mentions(body: str, mentions: list[dict], name_of) -> str:
 
 _daemon_last_ok_at: float = 0.0   # monotonic timestamp of last confirmed-alive check
 _DAEMON_OK_TTL: float = 5.0       # skip HTTP ping if daemon was healthy within this window
+async def _kill_process_tree(proc) -> None:
+    """Kill *proc* and its children without waiting forever for it to exit.
+
+    On Windows ``signal-cli`` is a .bat that starts java, and ``proc.kill()`` only ends
+    the .bat, leaving java (and the pipes) alive, so reap the whole tree there.
+    """
+    if os.name == "nt" and proc.pid:
+        try:
+            killer = await asyncio.create_subprocess_exec(
+                "taskkill", "/F", "/T", "/PID", str(proc.pid),
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            await asyncio.wait_for(killer.wait(), timeout=5)
+        except (OSError, asyncio.TimeoutError):
+            pass
+    try:
+        proc.kill()
+    except ProcessLookupError:
+        pass
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=5)
+    except asyncio.TimeoutError:
+        logger.warning("signal-cli (pid %s) did not exit after being killed", proc.pid)
+
+
 _RECEIVE_GRACE: float = 30.0      # seconds `signal-cli receive` may overrun its own --timeout
 
 
@@ -1347,6 +1374,7 @@ class SignalClient:
             try:
                 proc = await asyncio.create_subprocess_exec(
                     "signal-cli", "-u", self.account, "-o", "json", *args,
+                    stdin=asyncio.subprocess.DEVNULL,
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
                 )
@@ -1358,8 +1386,7 @@ class SignalClient:
                 )
             except asyncio.TimeoutError:
                 # signal-cli waits forever for the account's config lock when a daemon holds it
-                proc.kill()
-                await proc.wait()
+                await _kill_process_tree(proc)
                 raise SignalError(
                     f"signal-cli receive did not finish within {timeout + _RECEIVE_GRACE:g}s "
                     "(another signal-cli instance probably holds the account lock)"
