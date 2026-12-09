@@ -2,6 +2,12 @@
 
 All notable changes to signal-mcp are documented here.
 
+## [Unreleased]
+
+### Fixed
+
+- **`receive --watch` fallback on Windows:** when `signal-cli receive` overruns its deadline, the whole process tree is now killed (`taskkill /T`, since `signal-cli` is a .bat that starts java), waiting for it to exit is capped at 5 seconds, and `signal-cli` no longer inherits stdin. Not tested on Windows (see #24).
+
 ## [1.44.4] - 2026-12-03
 
 ### Fixed
