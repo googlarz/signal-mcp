@@ -614,21 +614,30 @@ async def _kill_process_tree(proc) -> None:
     On Windows ``signal-cli`` is a .bat that starts java, and ``proc.kill()`` only ends
     the .bat, leaving java (and the pipes) alive, so reap the whole tree there.
     """
-    if os.name == "nt" and proc.pid:
-        try:
-            killer = await asyncio.create_subprocess_exec(
-                "taskkill", "/F", "/T", "/PID", str(proc.pid),
-                stdin=asyncio.subprocess.DEVNULL,
-                stdout=asyncio.subprocess.DEVNULL,
-                stderr=asyncio.subprocess.DEVNULL,
-            )
-            await asyncio.wait_for(killer.wait(), timeout=5)
-        except (OSError, asyncio.TimeoutError):
-            pass
     try:
-        proc.kill()
-    except ProcessLookupError:
-        pass
+        if os.name == "nt" and proc.pid:
+            killer = None
+            try:
+                killer = await asyncio.create_subprocess_exec(
+                    "taskkill", "/F", "/T", "/PID", str(proc.pid),
+                    stdin=asyncio.subprocess.DEVNULL,
+                    stdout=asyncio.subprocess.DEVNULL,
+                    stderr=asyncio.subprocess.DEVNULL,
+                )
+                await asyncio.wait_for(killer.wait(), timeout=5)
+            except (OSError, asyncio.TimeoutError) as exc:
+                logger.warning("taskkill for signal-cli (pid %s) failed: %r", proc.pid, exc)
+                if killer is not None and killer.returncode is None:
+                    try:
+                        killer.kill()
+                    except ProcessLookupError:
+                        pass
+    finally:
+        # Also runs when this coroutine is cancelled during the taskkill wait.
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
     try:
         await asyncio.wait_for(proc.wait(), timeout=5)
     except asyncio.TimeoutError:

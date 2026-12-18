@@ -4,9 +4,15 @@ All notable changes to signal-mcp are documented here.
 
 ## [Unreleased]
 
+## [1.44.5] - 2026-12-18
+
 ### Fixed
 
-- **`receive --watch` fallback on Windows:** when `signal-cli receive` overruns its deadline, the whole process tree is now killed (`taskkill /T`, since `signal-cli` is a .bat that starts java), waiting for it to exit is capped at 5 seconds, and `signal-cli` no longer inherits stdin. Not tested on Windows (see #24).
+- **`receive --watch` fallback on Windows:** when `signal-cli receive` overruns its deadline, the whole process tree is now killed (`taskkill /T`, since `signal-cli` is a .bat that starts java), waiting for it to exit is capped at 5 seconds, and `signal-cli` no longer inherits stdin. A hung or missing `taskkill` is handled (killed or logged), and the process is also killed if the wait is cancelled. Not tested on Windows (see #24).
+
+### Changed
+
+- Contract snapshot refreshed for signal-cli 0.14.11 (only new optional send parameter `quoteGroupId`; not exposed yet).
 
 ## [1.44.4] - 2026-12-03
 

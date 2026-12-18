@@ -1298,3 +1298,81 @@ async def test_get_profile_returns_profile_names_from_contact_list(client):
 async def test_get_sticker_reads_the_data_field_signal_cli_returns(client):
     respx.post(DAEMON_URL).mock(return_value=httpx.Response(200, json=rpc_ok({"data": "WEBPBYTES"})))
     assert await client.get_sticker("pack1", 3) == "WEBPBYTES"
+
+
+class _FakeProc:
+    pid = 123
+
+    def __init__(self):
+        self.killed = False
+        self.returncode = None
+
+    def kill(self):
+        self.killed = True
+
+    async def wait(self):
+        return 0
+
+
+def test_kill_process_tree_windows_taskkill_missing_still_kills(monkeypatch):
+    import asyncio
+    from signal_mcp import client
+
+    async def boom(*a, **k):
+        raise FileNotFoundError("taskkill")
+
+    monkeypatch.setattr(client.os, "name", "nt")
+    monkeypatch.setattr(client.asyncio, "create_subprocess_exec", boom)
+    proc = _FakeProc()
+    asyncio.run(client._kill_process_tree(proc))
+    assert proc.killed
+
+
+def test_kill_process_tree_kills_hung_taskkill_and_proc(monkeypatch):
+    import asyncio
+    from signal_mcp import client
+
+    class Hung(_FakeProc):
+        async def wait(self):
+            await asyncio.sleep(60)
+
+    killer = Hung()
+
+    async def fake_exec(*a, **k):
+        return killer
+
+    monkeypatch.setattr(client.os, "name", "nt")
+    monkeypatch.setattr(client.asyncio, "create_subprocess_exec", fake_exec)
+    real_wait_for = asyncio.wait_for
+    monkeypatch.setattr(client.asyncio, "wait_for", lambda c, timeout: real_wait_for(c, 0.05))
+    proc = _FakeProc()
+    asyncio.run(client._kill_process_tree(proc))
+    assert killer.killed and proc.killed
+
+
+def test_kill_process_tree_kills_on_cancel(monkeypatch):
+    import asyncio
+    from signal_mcp import client
+
+    class Hung(_FakeProc):
+        async def wait(self):
+            await asyncio.sleep(60)
+
+    async def fake_exec(*a, **k):
+        return Hung()
+
+    monkeypatch.setattr(client.os, "name", "nt")
+    monkeypatch.setattr(client.asyncio, "create_subprocess_exec", fake_exec)
+    proc = _FakeProc()
+
+    async def run():
+        t = asyncio.ensure_future(client._kill_process_tree(proc))
+        await asyncio.sleep(0.05)
+        t.cancel()
+        try:
+            await t
+        except asyncio.CancelledError:
+            pass
+
+    asyncio.run(run())
+    assert proc.killed

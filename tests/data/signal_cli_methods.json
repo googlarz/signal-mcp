@@ -157,6 +157,7 @@
    "previewUrl",
    "quoteAttachment",
    "quoteAuthor",
+   "quoteGroupId",
    "quoteMention",
    "quoteMessage",
    "quoteTextStyle",
@@ -380,5 +381,5 @@
   ],
   "version": []
  },
- "signal_cli_version": "signal-cli 0.14.10"
+ "signal_cli_version": "signal-cli 0.14.11"
 }
