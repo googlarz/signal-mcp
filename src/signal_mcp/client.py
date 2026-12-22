@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import io
 import itertools
 import logging
 import os
@@ -9,6 +10,8 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
@@ -34,6 +37,7 @@ from .config import (
     signal_cli_not_found_message,
     validate_send_path,
 )
+from . import config as _config
 from .formatting import parse_styled_text, parse_styled_text_mapped
 from .models import Attachment, Contact, Group, GroupMember, Message, SendResult
 from . import store as _store
@@ -607,6 +611,45 @@ def _resolve_mentions(body: str, mentions: list[dict], name_of) -> str:
 
 
 _WINDOWS: bool = os.name == "nt"
+_DAEMON_START_WINDOW: float = 45.0  # how long one call waits for signal-cli (a cold JVM takes ~15 s)
+_DAEMON_POLL: float = 0.5
+_DAEMON_RETRY_PACE: float = 10.0  # after a failed start, this process waits this long before the next
+_DAEMON_ERR_CAP: int = 64 * 1024  # bytes of signal-cli's stderr kept per start
+_last_failed_start: float | None = None  # _clock() time of this process's last failed start
+_clock = time.monotonic  # one name, so tests can run the start window on a fake clock
+
+
+def _keep_errors(pipe) -> None:
+    """Copy the first _DAEMON_ERR_CAP bytes of signal-cli's stderr to _config.DAEMON_ERR_FILE.
+
+    Reads on after the cap, so a full pipe never blocks the daemon. The output can name
+    numbers and contacts: the file is the owner's only, and no error message repeats it.
+    """
+    out = None
+    try:
+        _config.DAEMON_ERR_FILE.parent.mkdir(parents=True, exist_ok=True)
+        out = os.open(_config.DAEMON_ERR_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
+    except OSError:
+        pass
+    try:
+        os.chmod(_config.DAEMON_ERR_FILE, 0o600)
+    except OSError:
+        pass
+    left = _DAEMON_ERR_CAP
+    try:
+        # os.read, not pipe.read: a buffered reader's lock held here would abort interpreter exit.
+        while chunk := os.read(pipe.fileno(), 4096):
+            if out is not None and left > 0:
+                try:
+                    os.write(out, chunk[:left])
+                    left -= len(chunk)
+                except OSError:
+                    left = 0  # a full disk ends the keeping, never the draining
+    except (OSError, ValueError, TypeError):
+        pass  # the pipe closed under us: nothing more to keep
+    finally:
+        if out is not None:
+            os.close(out)
 
 
 _PROC = Path("/proc")  # Linux: a process's exact arguments, with no ps needed
@@ -758,12 +801,32 @@ class SignalClient:
             if await self._daemon_alive():
                 return
 
-            stale_pid = read_daemon_pid()
-            if stale_pid:
-                ended = await asyncio.to_thread(_end_daemon, stale_pid)
-                clear_daemon_pid()
+            global _last_failed_start
+            if _last_failed_start is not None:
+                # Keeps a watch loop from restarting a signal-cli that keeps failing non-stop.
+                await asyncio.sleep(max(0.0, _last_failed_start + _DAEMON_RETRY_PACE - _clock()))
+                if await self._daemon_alive():  # another process's daemon came up meanwhile
+                    _last_failed_start = None
+                    return
+            deadline = _clock() + _DAEMON_START_WINDOW
+
+            # Wait for a daemon another process recorded, re-reading the file after each wait:
+            # a newer start may replace it while we wait.
+            examined = None
+            while (pid := read_daemon_pid()) and pid != examined:
+                examined = pid
+                if await self._recorded_daemon_came_up(pid, deadline):
+                    _last_failed_start = None
+                    return
+            if examined:
+                ended = await asyncio.to_thread(_end_daemon, examined)
+                if read_daemon_pid() == examined:
+                    clear_daemon_pid()
                 if ended:
                     await asyncio.sleep(0.5)
+
+            print(f"signal-mcp: starting signal-cli, which can take up to {_DAEMON_START_WINDOW:g} s",
+                  file=sys.stderr, flush=True)
 
             try:
                 proc = subprocess.Popen(
@@ -774,23 +837,62 @@ class SignalClient:
                         "--no-receive-stdout",
                     ],
                     stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
+                    stderr=subprocess.PIPE,
                 )
             except FileNotFoundError:
                 raise SignalCliNotFoundError(signal_cli_not_found_message()) from None
             except OSError as e:
+                _last_failed_start = _clock()
                 raise SignalError(f"could not start signal-cli daemon: {e}") from e
             save_daemon_pid(proc.pid)
+            errors = None
+            if isinstance(proc.stderr, io.IOBase):
+                errors = threading.Thread(target=_keep_errors, args=(proc.stderr,), daemon=True)
+                errors.start()
 
-            for _ in range(20):
-                await asyncio.sleep(0.5)
+            while True:
+                await asyncio.sleep(_DAEMON_POLL)
                 if await self._daemon_alive():
+                    _last_failed_start = None
                     return
+                if proc.poll() is not None:
+                    if errors is not None:
+                        errors.join(timeout=1)
+                    if read_daemon_pid() == proc.pid:
+                        clear_daemon_pid()
+                    # Lost to a daemon another process started meanwhile: wait for that one.
+                    other = read_daemon_pid()
+                    if other and other != proc.pid and await self._recorded_daemon_came_up(other, deadline):
+                        _last_failed_start = None
+                        return
+                    _last_failed_start = _clock()
+                    raise SignalError(
+                        f"signal-cli stopped while starting (exit code {proc.returncode}); "
+                        f"its output is in {_config.DAEMON_ERR_FILE}"
+                    )
+                if _clock() >= deadline:
+                    break
 
             raise SignalError(
-                "signal-cli daemon failed to start within 10 seconds. "
-                "Try running manually: signal-mcp daemon"
+                f"signal-cli did not answer within {_DAEMON_START_WINDOW:g} seconds; the next call "
+                f"will end it and start another. Its output is in {_config.DAEMON_ERR_FILE}"
             )
+
+    async def _recorded_daemon_came_up(self, pid: int, deadline: float) -> bool:
+        """Wait, until `deadline`, for a daemon another process has just started. False once it is
+        not (or cannot be told to be) a signal-cli daemon, or is too old to still be starting."""
+        try:
+            age = max(0.0, time.time() - _config.DAEMON_PID_FILE.stat().st_mtime)
+        except OSError:
+            return False
+        until = min(deadline, _clock() + max(0.0, _DAEMON_START_WINDOW - age))
+        while _clock() < until:
+            if await asyncio.to_thread(_is_signal_cli_daemon, pid) is not True:
+                return False
+            await asyncio.sleep(_DAEMON_POLL)
+            if await self._daemon_alive():
+                return True
+        return False
 
     async def stop_daemon(self) -> bool:
         """Stop the running daemon. Returns True if stopped."""

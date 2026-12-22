@@ -849,7 +849,7 @@ async def test_ensure_daemon_stale_pid_already_gone(client, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_ensure_daemon_timeout_raises(client, monkeypatch):
-    """ensure_daemon raises SignalError when daemon never starts within 20 polls."""
+    """ensure_daemon raises SignalError when the daemon never answers within its start window."""
     monkeypatch.setattr("signal_mcp.client._daemon_last_ok_at", 0.0)
     monkeypatch.setattr(client, "_daemon_alive", AsyncMock(return_value=False))
     monkeypatch.setattr("signal_mcp.client.asyncio.sleep", AsyncMock())
@@ -859,8 +859,11 @@ async def test_ensure_daemon_timeout_raises(client, monkeypatch):
 
     proc_mock = MagicMock()
     proc_mock.pid = 99996
+    proc_mock.poll.return_value = None  # still running, never answering
+    ticks = iter(range(0, 10_000))
+    monkeypatch.setattr("signal_mcp.client._clock", lambda: float(next(ticks)))  # 1 s per look
     with patch("signal_mcp.client.subprocess.Popen", return_value=proc_mock):
-        with pytest.raises(SignalError, match="daemon failed to start"):
+        with pytest.raises(SignalError, match="did not answer within 45 seconds"):
             await client.ensure_daemon()
 
 
@@ -1064,10 +1067,14 @@ async def test_stale_receive_lock_does_not_block_daemon_start(client, monkeypatc
     monkeypatch.setattr(client, "_daemon_alive", AsyncMock(return_value=False))
     monkeypatch.setattr(client_mod, "read_daemon_pid", lambda: None)
     monkeypatch.setattr(client_mod, "save_daemon_pid", lambda pid: None)
-    popen = MagicMock(return_value=MagicMock(pid=1))
+    proc = MagicMock(pid=1)
+    proc.poll.return_value = None
+    popen = MagicMock(return_value=proc)
     monkeypatch.setattr(client_mod.subprocess, "Popen", popen)
     monkeypatch.setattr(client_mod.asyncio, "sleep", AsyncMock())
-    with pytest.raises(SignalError, match="failed to start"):
+    ticks = iter(range(0, 10_000))
+    monkeypatch.setattr(client_mod, "_clock", lambda: float(next(ticks)))
+    with pytest.raises(SignalError, match="did not answer"):
         await client.ensure_daemon(force=True)  # daemon never answers in this test
     popen.assert_called_once()
 
