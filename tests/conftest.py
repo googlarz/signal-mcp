@@ -37,6 +37,7 @@ def isolate_live_service_state(monkeypatch, tmp_path_factory):
 
     state = tmp_path_factory.mktemp("signal-mcp-state")
     monkeypatch.setattr(_config, "DAEMON_PID_FILE", state / "daemon.pid")
+    monkeypatch.setattr(_config, "DAEMON_ERR_FILE", state / "daemon.err")
     monkeypatch.setattr(_config, "WEBHOOK_CONFIG_FILE", state / "webhook.json")
     monkeypatch.setattr(_client, "RECEIVE_LOCK_FILE", state / "receive.lock")
     monkeypatch.setattr(_desktop, "DESKTOP_IMPORT_LOCK_FILE", state / "desktop-import.lock")

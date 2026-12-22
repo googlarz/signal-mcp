@@ -13,6 +13,8 @@ ATTACHMENT_DIR = Path.home() / "Downloads" / "signal-attachments"
 # Where signal-cli itself stores received attachments, one file per attachment id.
 SIGNAL_CLI_ATTACHMENTS_DIR = Path.home() / ".local" / "share" / "signal-cli" / "attachments"
 DAEMON_PID_FILE = Path.home() / ".local" / "share" / "signal-mcp" / "daemon.pid"
+# signal-cli's stderr from the last daemon start: may name numbers and contacts, owner-only.
+DAEMON_ERR_FILE = Path.home() / ".local" / "share" / "signal-mcp" / "daemon.err"
 DAEMON_MESSAGES_LOG = Path.home() / ".local" / "share" / "signal-mcp" / "daemon-messages.jsonl"
 RECEIVE_LOCK_FILE = Path.home() / ".local" / "share" / "signal-mcp" / "receive.lock"
 WEBHOOK_CONFIG_FILE = Path.home() / ".local" / "share" / "signal-mcp" / "webhook.json"
