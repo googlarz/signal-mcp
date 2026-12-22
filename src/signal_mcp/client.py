@@ -606,6 +606,55 @@ def _resolve_mentions(body: str, mentions: list[dict], name_of) -> str:
     return units.decode("utf-16-le")
 
 
+_WINDOWS: bool = os.name == "nt"
+
+
+_PROC = Path("/proc")  # Linux: a process's exact arguments, with no ps needed
+
+
+def _is_signal_cli_args(args: list[str]) -> bool:
+    # The native binary, a wrapper script run by its interpreter, or the JVM build's main class.
+    named = any(os.path.basename(a) == "signal-cli" for a in args[:2]) or "org.asamk.signal.Main" in args
+    return named and "daemon" in args
+
+
+def _is_signal_cli_daemon(pid: int) -> bool | None:
+    """True if *pid* is a running signal-cli daemon, False if it is not (or is gone), None when
+    this machine gives no way to tell.
+
+    The PID file outlives a reboot, after which the number may be gone or belong
+    to any other program.
+    """
+    if not _WINDOWS and (_PROC / "self").is_dir():
+        try:
+            raw = (_PROC / str(pid) / "cmdline").read_bytes()
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return None
+        return _is_signal_cli_args(raw.decode(errors="replace").split("\0"))
+    cmd = (["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"] if _WINDOWS
+           else ["ps", "-ww", "-p", str(pid), "-o", "args="])
+    try:
+        out = subprocess.run(cmd, capture_output=True, timeout=10).stdout.decode(errors="replace").strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if _WINDOWS:
+        return out.lower().startswith('"signal-cli.exe"')
+    return _is_signal_cli_args(out.split())
+
+
+def _end_daemon(pid: int) -> bool:
+    """End *pid* if it is a signal-cli daemon. True if it was one and was told to stop."""
+    if _is_signal_cli_daemon(pid) is not True:
+        return False
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:  # gone meanwhile; Windows says so with winerror 87 or 5, not ProcessLookupError
+        return False
+    return True
+
+
 _daemon_last_ok_at: float = 0.0   # monotonic timestamp of last confirmed-alive check
 _DAEMON_OK_TTL: float = 5.0       # skip HTTP ping if daemon was healthy within this window
 async def _kill_process_tree(proc) -> None:
@@ -711,12 +760,10 @@ class SignalClient:
 
             stale_pid = read_daemon_pid()
             if stale_pid:
-                try:
-                    os.kill(stale_pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
+                ended = await asyncio.to_thread(_end_daemon, stale_pid)
                 clear_daemon_pid()
-                await asyncio.sleep(0.5)
+                if ended:
+                    await asyncio.sleep(0.5)
 
             try:
                 proc = subprocess.Popen(
@@ -749,23 +796,21 @@ class SignalClient:
         """Stop the running daemon. Returns True if stopped."""
         pid = read_daemon_pid()
         if pid:
-            try:
-                os.kill(pid, signal.SIGTERM)
-                clear_daemon_pid()
+            # Keep the record when we cannot tell what the pid is: it may still be the daemon.
+            if await asyncio.to_thread(_is_signal_cli_daemon, pid) is None:
+                return False
+            ended = await asyncio.to_thread(_end_daemon, pid)
+            clear_daemon_pid()
+            if ended:
                 return True
-            except ProcessLookupError:
-                clear_daemon_pid()
         try:
             result = subprocess.run(
                 ["lsof", "-ti", f"tcp:{DAEMON_PORT}", "-sTCP:LISTEN"],
                 capture_output=True, text=True,
             )
             for pid_str in result.stdout.strip().splitlines():
-                try:
-                    os.kill(int(pid_str), signal.SIGTERM)
+                if pid_str.isdigit() and await asyncio.to_thread(_end_daemon, int(pid_str)):
                     return True
-                except (ValueError, ProcessLookupError):
-                    pass
         except FileNotFoundError:
             pass
         return False

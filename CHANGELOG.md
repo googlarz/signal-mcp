@@ -6,6 +6,7 @@ All notable changes to signal-mcp are documented here.
 
 ### Fixed
 - A failed background name pre-load at server start now logs one warning instead of an unretrieved-task traceback.
+- **A leftover `daemon.pid` no longer blocks the daemon or ends another program.** The file outlives a reboot, after which its number is gone or belongs to some other process. `ensure_daemon` and `stop_daemon` caught only `ProcessLookupError`, but on Windows a gone pid raises `OSError` (winerror 87, or 5), which left the file in place and failed every later start; and a pid reused by another program was ended. A recorded pid (and an `lsof` hit on the port) is now ended only if `ps` or `tasklist` shows a signal-cli daemon, and any `OSError` from the kill counts as already gone (#27).
 
 ## [1.44.5] - 2026-12-18
 

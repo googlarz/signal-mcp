@@ -797,6 +797,7 @@ async def test_ensure_daemon_starts_when_dead(client, monkeypatch, tmp_path):
 @pytest.mark.asyncio
 async def test_ensure_daemon_kills_stale_pid(client, monkeypatch, tmp_path):
     """ensure_daemon terminates stale PID before starting new daemon."""
+    monkeypatch.setattr("signal_mcp.client._is_signal_cli_daemon", lambda pid: True)
     import os
     import signal as _signal
 
@@ -827,6 +828,7 @@ async def test_ensure_daemon_kills_stale_pid(client, monkeypatch, tmp_path):
 @pytest.mark.asyncio
 async def test_ensure_daemon_stale_pid_already_gone(client, monkeypatch):
     """ensure_daemon handles ProcessLookupError when killing stale PID."""
+    monkeypatch.setattr("signal_mcp.client._is_signal_cli_daemon", lambda pid: True)
     def fake_kill(pid, sig):
         raise ProcessLookupError
 
@@ -867,6 +869,7 @@ async def test_ensure_daemon_timeout_raises(client, monkeypatch):
 @pytest.mark.asyncio
 async def test_stop_daemon_with_pid_file(client, monkeypatch):
     """stop_daemon sends SIGTERM to pid from file and returns True."""
+    monkeypatch.setattr("signal_mcp.client._is_signal_cli_daemon", lambda pid: True)
     killed = {}
 
     def fake_kill(pid, sig):
@@ -884,6 +887,7 @@ async def test_stop_daemon_with_pid_file(client, monkeypatch):
 @pytest.mark.asyncio
 async def test_stop_daemon_pid_already_gone(client, monkeypatch):
     """stop_daemon handles ProcessLookupError on pid from file, falls through to lsof."""
+    monkeypatch.setattr("signal_mcp.client._is_signal_cli_daemon", lambda pid: True)
     def fake_kill(pid, sig):
         raise ProcessLookupError
 
@@ -901,6 +905,7 @@ async def test_stop_daemon_pid_already_gone(client, monkeypatch):
 @pytest.mark.asyncio
 async def test_stop_daemon_no_pid_lsof_finds_process(client, monkeypatch):
     """stop_daemon falls back to lsof when no pid file, kills found pid."""
+    monkeypatch.setattr("signal_mcp.client._is_signal_cli_daemon", lambda pid: True)
     killed = {}
     kill_calls = []
 
