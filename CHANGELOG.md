@@ -4,6 +4,11 @@ All notable changes to signal-mcp are documented here.
 
 ## [Unreleased]
 
+### Fixed
+
+- **A leftover `daemon.pid` no longer blocks the daemon or ends another program.** The file outlives a reboot, after which its number is gone or belongs to some other process. `ensure_daemon` and `stop_daemon` caught only `ProcessLookupError`, but on Windows a gone pid raises `OSError` (winerror 87, or 5), which left the file in place and failed every later start; and a pid reused by another program was ended. A recorded pid (and an `lsof` hit on the port) is now ended only if `/proc` (Linux), `ps` or `tasklist` shows a signal-cli daemon, and any `OSError` from the kill counts as already gone. When the machine gives no way to tell (no `/proc` and no usable `ps`), `stop_daemon` ends nothing and keeps the file (#27).
+- **A slow or failed daemon start can be told apart.** `ensure_daemon` waited a fixed 10 seconds, so a cold JVM signal-cli (often about 15 s) was ended by the next call and started again, and a signal-cli that exited at once (no Java, port taken) read the same: "failed to start within 10 seconds". It now waits up to 45 seconds of real time, waits for a daemon another process has just started (re-reading `daemon.pid`, so a newer start is waited for too) instead of ending it, and reports at once when signal-cli exits, with its exit code. A start that loses to another process's daemon waits for that one rather than failing. A daemon that does not answer within 45 seconds is reported as such, and the next call ends it and starts another. The first 64 KiB of signal-cli's stderr from that start is kept in `~/.local/share/signal-mcp/daemon.err` (owner-only; it can name numbers and contacts), and the error names that file rather than repeating it. Only the process that started the daemon reads its stderr, so later output is lost once that process exits. After a failed start the same process waits 10 seconds before starting signal-cli again, so a watch loop does not restart it non-stop (#27).
+
 ## [1.44.5] - 2026-12-18
 
 ### Fixed
