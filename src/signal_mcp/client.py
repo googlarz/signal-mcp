@@ -679,11 +679,17 @@ def _is_signal_cli_daemon(pid: int) -> bool | None:
     cmd = (["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"] if _WINDOWS
            else ["ps", "-ww", "-p", str(pid), "-o", "args="])
     try:
-        out = subprocess.run(cmd, capture_output=True, timeout=10).stdout.decode(errors="replace").strip()
+        ran = subprocess.run(cmd, capture_output=True, timeout=10)
     except (OSError, subprocess.TimeoutExpired):
         return None
+    out, err = (x.decode(errors="replace").strip() for x in (ran.stdout, ran.stderr))
     if _WINDOWS:
+        # "No tasks are running" is an answer; an error, or nothing at all, is not.
+        if ran.returncode != 0 or not (out or err):
+            return None
         return out.lower().startswith('"signal-cli.exe"')
+    if not out:  # ps exits with 1 and says nothing when there is no such process
+        return False if ran.returncode == 1 and not err else None
     return _is_signal_cli_args(out.split())
 
 
@@ -818,7 +824,8 @@ class SignalClient:
                 if await self._recorded_daemon_came_up(pid, deadline):
                     _last_failed_start = None
                     return
-            if examined:
+            # Keep the record when we cannot tell what the pid is: it may still be the daemon.
+            if examined and await asyncio.to_thread(_is_signal_cli_daemon, examined) is not None:
                 ended = await asyncio.to_thread(_end_daemon, examined)
                 if read_daemon_pid() == examined:
                     clear_daemon_pid()
@@ -828,6 +835,8 @@ class SignalClient:
             print(f"signal-mcp: starting signal-cli, which can take up to {_DAEMON_START_WINDOW:g} s",
                   file=sys.stderr, flush=True)
 
+            # A window of its own: waiting for another daemon above may have used up the first one.
+            deadline = _clock() + _DAEMON_START_WINDOW
             try:
                 proc = subprocess.Popen(
                     [
@@ -844,35 +853,39 @@ class SignalClient:
             except OSError as e:
                 _last_failed_start = _clock()
                 raise SignalError(f"could not start signal-cli daemon: {e}") from e
+            other = read_daemon_pid()  # recorded since we looked, by a process starting at the same time
             save_daemon_pid(proc.pid)
             errors = None
             if isinstance(proc.stderr, io.IOBase):
                 errors = threading.Thread(target=_keep_errors, args=(proc.stderr,), daemon=True)
                 errors.start()
 
+            failed = None
             while True:
                 await asyncio.sleep(_DAEMON_POLL)
                 if await self._daemon_alive():
                     _last_failed_start = None
                     return
-                if proc.poll() is not None:
+                if failed is None and proc.poll() is not None:
                     if errors is not None:
                         errors.join(timeout=1)
+                    failed = (f"signal-cli stopped while starting (exit code {proc.returncode}); "
+                              f"its output is in {_config.DAEMON_ERR_FILE}")
                     if read_daemon_pid() == proc.pid:
-                        clear_daemon_pid()
-                    # Lost to a daemon another process started meanwhile: wait for that one.
-                    other = read_daemon_pid()
-                    if other and other != proc.pid and await self._recorded_daemon_came_up(other, deadline):
-                        _last_failed_start = None
-                        return
-                    _last_failed_start = _clock()
-                    raise SignalError(
-                        f"signal-cli stopped while starting (exit code {proc.returncode}); "
-                        f"its output is in {_config.DAEMON_ERR_FILE}"
-                    )
+                        if other and await asyncio.to_thread(_is_signal_cli_daemon, other) is not False:
+                            save_daemon_pid(other)
+                        else:
+                            clear_daemon_pid()
+                    # It may have lost to a daemon another process started at the same time, whose pid
+                    # we may never have seen. So say it now, and raise only if none comes up.
+                    print(f"signal-mcp: {failed}. Waiting in case another process is starting it.",
+                          file=sys.stderr, flush=True)
                 if _clock() >= deadline:
                     break
 
+            if failed:
+                _last_failed_start = _clock()
+                raise SignalError(failed)
             raise SignalError(
                 f"signal-cli did not answer within {_DAEMON_START_WINDOW:g} seconds; the next call "
                 f"will end it and start another. Its output is in {_config.DAEMON_ERR_FILE}"

@@ -16,11 +16,11 @@ def client():
     return SignalClient(account="+10000000000")
 
 
-def ps_says(monkeypatch, out: str, windows: bool = False):
+def ps_says(monkeypatch, out: str, windows: bool = False, returncode: int = 0, err: str = ""):
     monkeypatch.setattr(client_mod, "_WINDOWS", windows)
     monkeypatch.setattr(client_mod, "_PROC", client_mod.Path("/nonexistent-proc"))  # use ps
     monkeypatch.setattr(client_mod.subprocess, "run",
-                        lambda *a, **k: SimpleNamespace(stdout=out.encode(), returncode=0))
+                        lambda *a, **k: SimpleNamespace(stdout=out.encode(), stderr=err.encode(), returncode=returncode))
 
 
 @pytest.mark.parametrize("out, windows, expected", [
@@ -29,13 +29,26 @@ def ps_says(monkeypatch, out: str, windows: bool = False):
     ("java -classpath /opt/lib org.asamk.signal.Main -u +1 daemon", False, True),
     ("sleep 300", False, False),
     ("vim signal-cli", False, False),  # names signal-cli, but is no daemon
-    ("", False, False),  # gone
     ('"signal-cli.exe","4242","Console","1","9,000 K"', True, True),
     ('"notepad.exe","4242","Console","1","9,000 K"', True, False),
     ("INFO: No tasks are running which match the specified criteria.", True, False),
 ])
 def test_is_signal_cli_daemon(monkeypatch, out, windows, expected):
     ps_says(monkeypatch, out, windows)
+    assert client_mod._is_signal_cli_daemon(4242) is expected
+
+
+@pytest.mark.parametrize("windows, returncode, out, err, expected", [
+    (False, 1, "", "", False),  # how ps says "no such process"
+    (False, 0, "", "", None),
+    (False, 1, "", "ps: unrecognized option: p", None),  # BusyBox
+    (False, 2, "", "", None),
+    (True, 0, "", "INFO: No tasks are running which match the specified criteria.", False),
+    (True, 0, "", "", None),
+    (True, 1, "", "ERROR: Access denied", None),
+])
+def test_a_lookup_that_failed_is_not_a_no(monkeypatch, windows, returncode, out, err, expected):
+    ps_says(monkeypatch, out, windows, returncode, err)
     assert client_mod._is_signal_cli_daemon(4242) is expected
 
 
@@ -55,7 +68,7 @@ def test_the_lookup_asks_about_the_pid_it_was_given(monkeypatch):
         monkeypatch.setattr(client_mod, "_WINDOWS", windows)
         monkeypatch.setattr(client_mod, "_PROC", client_mod.Path("/nonexistent-proc"))
         monkeypatch.setattr(client_mod.subprocess, "run",
-                            lambda cmd, **k: asked.append(cmd) or SimpleNamespace(stdout=b"", returncode=0))
+                            lambda cmd, **k: asked.append(cmd) or SimpleNamespace(stdout=b"", stderr=b"", returncode=0))
         client_mod._is_signal_cli_daemon(4242)
     assert asked[0][:4] == ["ps", "-ww", "-p", "4242"]
     assert asked[1][:3] == ["tasklist", "/FI", "PID eq 4242"]

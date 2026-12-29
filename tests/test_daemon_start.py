@@ -1,6 +1,7 @@
 """Starting the daemon: a cold JVM signal-cli can take longer than 10 seconds, a daemon another
 process has just started must be waited for rather than ended, and a signal-cli that exits while
 starting is reported at once with its exit code, its stderr kept in an owner-only file."""
+import asyncio
 import os
 import stat
 import time
@@ -18,6 +19,17 @@ def client(monkeypatch, tmp_path):
     monkeypatch.setattr(client_mod, "_daemon_last_ok_at", 0.0)
     monkeypatch.setattr(client_mod, "_last_failed_start", None)
     return SignalClient(account="+10000000000")
+
+
+real_kill = os.kill
+
+
+@pytest.fixture(autouse=True)
+def no_real_kill(monkeypatch):
+    """The pids here are made up, and could belong to a real process on the machine running the tests."""
+    kill = MagicMock()
+    monkeypatch.setattr(client_mod.os, "kill", kill)
+    return kill
 
 
 def alive_after(client, monkeypatch, calls):
@@ -145,6 +157,76 @@ async def test_a_start_that_loses_to_another_waits_for_the_winner(client, monkey
     assert client_mod._last_failed_start is None
 
 
+def losing_start(monkeypatch, winner_pid=None):
+    """Our signal-cli exits with 1 at once. With winner_pid, another process records its daemon just
+    before we record ours, so our pid is the last one saved."""
+    proc = running_proc(pid=99999)
+    proc.poll.return_value = 1
+    proc.returncode = 1
+
+    def popen(*a, **k):
+        if winner_pid:
+            config.DAEMON_PID_FILE.write_text(str(winner_pid))
+        return proc
+    monkeypatch.setattr(client_mod.subprocess, "Popen", popen)
+    monkeypatch.setattr(client_mod, "_is_signal_cli_daemon", lambda pid: pid == winner_pid)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("winner_pid", [5353, None])  # None: we never saw its pid
+async def test_a_loser_that_saved_its_pid_last_still_waits_for_the_winner(client, monkeypatch, winner_pid):
+    clock = FakeClock(monkeypatch)
+    comes_up_at = clock.now + 30
+    monkeypatch.setattr(client, "_daemon_alive", AsyncMock(side_effect=lambda: clock.now >= comes_up_at))
+    losing_start(monkeypatch, winner_pid)
+    await client.ensure_daemon()
+    assert client_mod._last_failed_start is None
+    # the winner's record is put back, and never ours, which is dead
+    assert client_mod.read_daemon_pid() == winner_pid
+
+
+@pytest.mark.asyncio
+async def test_a_failed_start_is_raised_when_the_window_ends(client, monkeypatch):
+    clock = FakeClock(monkeypatch)
+    began = clock.now
+    monkeypatch.setattr(client, "_daemon_alive", AsyncMock(return_value=False))
+    losing_start(monkeypatch)
+    with pytest.raises(SignalError, match="exit code 1"):
+        await client.ensure_daemon()
+    assert 45 <= clock.now - began <= 46
+    assert not config.DAEMON_PID_FILE.exists()
+
+
+@pytest.mark.asyncio
+async def test_waiting_for_a_hung_daemon_leaves_ours_its_whole_window(client, monkeypatch, no_real_kill):
+    clock = FakeClock(monkeypatch)
+    config.DAEMON_PID_FILE.write_text("4242")  # fresh, signal-cli, and it never answers
+    monkeypatch.setattr(client_mod, "_is_signal_cli_daemon", lambda pid: pid == 4242)
+    started = []
+
+    def popen(*a, **k):
+        started.append(clock.now)
+        return running_proc()
+    monkeypatch.setattr(client_mod.subprocess, "Popen", popen)
+    monkeypatch.setattr(client, "_daemon_alive", AsyncMock(side_effect=lambda: bool(started) and clock.now >= started[0] + 40))
+    await client.ensure_daemon()
+    assert no_real_kill.call_args[0][0] == 4242
+
+
+@pytest.mark.asyncio
+async def test_the_record_is_kept_when_the_lookup_fails(client, monkeypatch, no_real_kill):
+    """Not knowing what the recorded pid is must not lose track of it while it may be the daemon."""
+    FakeClock(monkeypatch)
+    config.DAEMON_PID_FILE.write_text("4242")
+    monkeypatch.setattr(client, "_daemon_alive", AsyncMock(return_value=False))
+    losing_start(monkeypatch)
+    monkeypatch.setattr(client_mod, "_is_signal_cli_daemon", lambda pid: None)
+    with pytest.raises(SignalError):
+        await client.ensure_daemon()
+    no_real_kill.assert_not_called()
+    assert config.DAEMON_PID_FILE.read_text() == "4242"
+
+
 @pytest.mark.asyncio
 async def test_a_fresh_pid_file_of_another_program_is_not_waited_for(client, monkeypatch):
     FakeClock(monkeypatch)
@@ -171,6 +253,7 @@ async def test_a_failed_start_is_recorded_and_a_good_one_clears_it(client, monke
     run_as_signal_cli(monkeypatch, fake)
     monkeypatch.setattr(client, "_daemon_alive", AsyncMock(return_value=False))
     monkeypatch.setattr(client_mod, "read_daemon_pid", lambda: None)
+    monkeypatch.setattr(client_mod, "_DAEMON_START_WINDOW", 1.0)
     with pytest.raises(SignalError, match="exit code 3"):
         await client.ensure_daemon()
     assert client_mod._last_failed_start is not None
@@ -229,7 +312,7 @@ async def test_an_old_daemon_that_does_not_answer_is_replaced(client, monkeypatc
 
 
 @pytest.mark.asyncio
-async def test_an_exit_while_starting_is_reported_at_once_with_its_stderr_kept(client, monkeypatch, tmp_path):
+async def test_an_exit_while_starting_is_said_at_once_and_raised_when_nobody_else_came_up(client, monkeypatch, tmp_path, capsys):
     # A real process standing in for signal-cli: it writes to stderr and exits 127.
     fake = tmp_path / "fake-cli.sh"
     fake.write_text("#!/bin/sh\necho 'java.exe not found for +15550001111' >&2\nexit 127\n")
@@ -238,10 +321,14 @@ async def test_an_exit_while_starting_is_reported_at_once_with_its_stderr_kept(c
     config.DAEMON_ERR_FILE.write_text("old")
     config.DAEMON_ERR_FILE.chmod(0o644)
     monkeypatch.setattr(client, "_daemon_alive", AsyncMock(return_value=False))
-    started = time.monotonic()
+    monkeypatch.setattr(client_mod, "_DAEMON_START_WINDOW", 2.0)
+    start = asyncio.create_task(client.ensure_daemon())
+    await asyncio.sleep(1.5)
+    said = capsys.readouterr().err
+    assert "exit code 127" in said and "+15550001111" not in said
+    assert not start.done()  # another process's daemon may still come up
     with pytest.raises(SignalError) as e:
-        await client.ensure_daemon()
-    assert time.monotonic() - started < 5
+        await start
     assert "127" in str(e.value) and str(config.DAEMON_ERR_FILE) in str(e.value)
     assert "+15550001111" not in str(e.value)
     kept = config.DAEMON_ERR_FILE.read_text()
@@ -261,7 +348,7 @@ async def test_the_kept_stderr_is_capped_and_never_blocks_the_daemon(client, mon
     monkeypatch.setattr(client, "_daemon_alive", AsyncMock(side_effect=lambda: up.exists()))
     monkeypatch.setattr(client_mod, "read_daemon_pid", lambda: None)
     await client.ensure_daemon()
-    os.kill(int(config.DAEMON_PID_FILE.read_text()), 9)
+    real_kill(int(config.DAEMON_PID_FILE.read_text()), 9)
     assert 0 < config.DAEMON_ERR_FILE.stat().st_size <= client_mod._DAEMON_ERR_CAP
 
 
