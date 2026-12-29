@@ -1,9 +1,25 @@
 """Shared test helpers."""
+import socket
 from pathlib import Path
 
 import pytest
 from mcp.types import CallToolRequestParams
 from signal_mcp.server import call_tool as _call_tool, get_client, TOOLS  # re-export for tests
+from signal_mcp.config import DAEMON_PORT
+
+
+@pytest.fixture(autouse=True)
+def block_live_daemon(monkeypatch):
+    """Refuse connections to the daemon port, so a test never reaches a real signal-cli."""
+    for name in ("connect", "connect_ex"):
+        real = getattr(socket.socket, name)
+
+        def guarded(sock, address, _real=real):
+            if isinstance(address, tuple) and address[1:2] == (DAEMON_PORT,):
+                raise ConnectionRefusedError("tests must not reach the real daemon")
+            return _real(sock, address)
+
+        monkeypatch.setattr(socket.socket, name, guarded)
 
 
 @pytest.fixture(autouse=True)
