@@ -3386,6 +3386,16 @@ app.add_request_handler("tools/list", RequestParams, _list_tools)
 app.add_request_handler("tools/call", CallToolRequestParams, call_tool)
 
 
+async def _prewarm_caches(client) -> None:
+    """Load name caches in the background; a slow daemon only costs a warning."""
+    try:
+        await client._ensure_caches()
+    except Exception as exc:
+        import sys
+        reason = f"{type(exc).__name__}: {exc}"
+        print(f"[signal-mcp] WARNING: could not pre-load names: {reason}", file=sys.stderr)
+
+
 async def serve() -> None:  # pragma: no cover
     _store.init_db()
     try:
@@ -3394,7 +3404,7 @@ async def serve() -> None:  # pragma: no cover
         # Pre-warm: start daemon in background so first tool call doesn't cold-start
         await client.prewarm()
         # Pre-load contact + group names concurrently in background
-        _t = asyncio.create_task(client._ensure_caches())
+        _t = asyncio.create_task(_prewarm_caches(client))
         client._background_tasks.append(_t)
         # Watchdog is already started by prewarm() via _start_watchdog() (idempotent)
     except RuntimeError as exc:
