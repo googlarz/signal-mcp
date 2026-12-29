@@ -4,6 +4,9 @@ All notable changes to signal-mcp are documented here.
 
 ## [Unreleased]
 
+### Fixed
+- A failed background name pre-load at server start now logs one warning instead of an unretrieved-task traceback.
+
 ## [1.44.5] - 2026-12-18
 
 ### Fixed
