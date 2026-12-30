@@ -177,3 +177,34 @@ async def test_the_stream_stops_on_a_daemon_that_receives_by_itself(client, monk
     with pytest.raises(DaemonAutoReceiveError):
         async for _ in client.receive_stream(poll_interval=0):
             pass
+
+
+@pytest.mark.parametrize("flag", ["ignore_attachments", "ignore_stories", "ignore_avatars", "ignore_stickers"])
+async def test_an_ignore_flag_a_daemon_cannot_honour_is_refused(client, monkeypatch, flag):
+    monkeypatch.setattr(client, "_daemon_alive", AsyncMock(return_value=True))
+    rpc, spawn = AsyncMock(return_value=[]), AsyncMock()
+    monkeypatch.setattr(client, "_rpc", rpc)
+    monkeypatch.setattr(client_mod.asyncio, "create_subprocess_exec", spawn)
+    for receive in (client.receive, client.receive_direct):
+        with pytest.raises(SignalError, match=f"{flag}.*daemon is running"):
+            await receive(**{flag: True})
+    rpc.assert_not_called()  # nothing was taken off the server
+    spawn.assert_not_called()
+    assert await client.receive(**{flag: False}) == []
+
+
+async def test_looking_up_names_before_a_receive_starts_no_daemon(monkeypatch):
+    """The receive tools load contact and group names first; that must not start a daemon."""
+    monkeypatch.setattr(client_mod, "_contact_cache_loaded", False)
+    monkeypatch.setattr(client_mod, "_group_cache_loaded", False)
+    monkeypatch.setattr(client_mod, "_daemon_last_ok_at", 0.0)
+    client = SignalClient(account=OWN)
+    start = AsyncMock(side_effect=AssertionError("started a daemon"))
+    monkeypatch.setattr(client, "_start_daemon", start)
+    monkeypatch.setattr(client._http, "post", AsyncMock(side_effect=httpx.ConnectError("refused")))
+    await client._ensure_caches()
+    assert client.resolve_name(ALICE) == ALICE
+    start.assert_not_called()
+    assert client_mod._contact_cache_loaded is False  # so a later call with a daemon fills it
+    with pytest.raises(AssertionError, match="started a daemon"):
+        await client.send_message(ALICE, "hi")  # anything that sends still starts one

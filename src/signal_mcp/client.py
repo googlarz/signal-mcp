@@ -3,6 +3,8 @@
 import asyncio
 import base64
 import contextlib
+import contextvars
+import functools
 import io
 import itertools
 import json
@@ -840,6 +842,28 @@ def _keep_failed_envelope(raw: str, why: Exception) -> None:
         logger.error("could not process an incoming envelope (%s) or keep it (%s)", type(why).__name__, e)
 
 
+# set where a missing daemon is not a reason to start one (see _starts_no_daemon)
+_NO_DAEMON_START = contextvars.ContextVar("signal_mcp_no_daemon_start", default=False)
+
+
+@contextlib.contextmanager
+def _no_daemon_start():
+    token = _NO_DAEMON_START.set(True)
+    try:
+        yield
+    finally:
+        _NO_DAEMON_START.reset(token)
+
+
+def _starts_no_daemon(method):
+    """For work that must not start a daemon as a side effect: calls in it just fail without one."""
+    @functools.wraps(method)
+    async def wrapper(*args, **kwargs):
+        with _no_daemon_start():
+            return await method(*args, **kwargs)
+    return wrapper
+
+
 def _busy_message(what: str) -> str:
     return (f"could not {what} the signal-cli daemon: another signal-mcp process has been starting, "
             f"stopping or receiving for {_LOCK_WAIT:g} s. Try again.")
@@ -894,7 +918,7 @@ class SignalClient:
         # A background watcher owns message ingestion and may deliberately use
         # another source (for example Signal Desktop) or an externally managed
         # signal-cli daemon.  Never start a competing daemon in that case.
-        if is_service_installed():
+        if is_service_installed() or _NO_DAEMON_START.get():
             return
         # TTL fast path: skip HTTP ping if daemon was healthy recently
         if not force and time.monotonic() - _daemon_last_ok_at < _DAEMON_OK_TTL:
@@ -1573,18 +1597,23 @@ class SignalClient:
         """Receive through the daemon or directly; returns newly stored messages plus receipts.
 
         Asks the daemon if one answers, else runs `signal-cli receive`; it never starts or stops
-        a daemon. wait_for_lock: seconds to wait while another process starts, stops or receives
+        a daemon. ignore_* with a daemon answering raises SignalError. wait_for_lock: seconds to wait while another process starts, stops or receives
         before raising ReceiveBusyError. ignore_flags: signal-cli's ignore-* switches, for the
         direct receive only (a daemon takes them when it starts).
         """
         if unknown := set(ignore_flags) - set(_IGNORE_FLAGS):
             raise TypeError(f"unknown receive options: {', '.join(sorted(unknown))}")
         limit = max_messages or _RECEIVE_BATCH
+        ignored = [name for name in _IGNORE_FLAGS if ignore_flags.get(name)]
         try:
             async with _account_lock(wait_for_lock):
                 if await self._daemon_alive():
+                    if ignored:  # a daemon takes these when it starts; receiving anyway would ignore them
+                        raise SignalError(
+                            f"{', '.join(ignored)} can't be honoured while a signal-cli daemon is running. "
+                            "Nothing was received: call again without them, or stop the daemon first.")
                     return await self._receive_from_daemon(timeout, limit)
-                flags = [f"--{name.replace('_', '-')}" for name in _IGNORE_FLAGS if ignore_flags.get(name)]
+                flags = [f"--{name.replace('_', '-')}" for name in ignored]
                 return await self._receive_with_signal_cli(timeout, limit, flags)
         except _config.LockBusy:
             raise ReceiveBusyError(
@@ -1875,6 +1904,7 @@ class SignalClient:
 
     # ── Contact name resolution ───────────────────────────────────────────────
 
+    @_starts_no_daemon
     async def _ensure_contact_cache(self) -> None:
         """Load contacts into module-level cache.
 
@@ -1928,6 +1958,7 @@ class SignalClient:
         except SignalError:
             pass  # will retry on next call
 
+    @_starts_no_daemon
     async def _ensure_group_cache(self) -> None:
         """Load group names into module-level cache (TTL same as contact cache)."""
         global _group_cache, _group_cache_loaded, _group_cache_at
