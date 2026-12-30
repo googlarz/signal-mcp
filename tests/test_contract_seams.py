@@ -48,7 +48,7 @@ def test_watch_unknown_confirm_sends_means_on(monkeypatch, capsys):
 def test_watch_send_scheduled_env(monkeypatch, value, expected):
     monkeypatch.setenv("SIGNAL_MCP_SEND_SCHEDULED", value)
     with patch("signal_mcp.cli.SignalClient") as client_class, patch("signal_mcp.cli._WatchScheduler") as scheduler, \
-            patch("signal_mcp.desktop.SIGNAL_DB") as db, patch("signal_mcp.cli.is_service_installed", return_value=False):
+            patch("signal_mcp.desktop.SIGNAL_DB") as db:
         db.exists.return_value = False
         client = client_class.return_value.__aenter__.return_value
         client.receive_direct = AsyncMock(side_effect=KeyboardInterrupt)

@@ -15,7 +15,8 @@ import click
 
 from . import __version__, config as _config, store as _store
 from .client import (
-    _DAEMON_START_WINDOW, _E164_RE, _LOCK_WAIT, SignalClient, SignalCliNotFoundError, SignalError, daemon_args,
+    _DAEMON_START_WINDOW, _E164_RE, _LOCK_WAIT, DaemonAutoReceiveError, ReceiveBusyError, SignalClient,
+    SignalCliNotFoundError, SignalError, daemon_args,
 )
 from .config import (
     DAEMON_PORT,
@@ -24,7 +25,6 @@ from .config import (
     detect_account,
     env_flag,
     get_account_data_dir,
-    is_service_installed,
     save_daemon_pid,
     signal_cli_not_found_message,
 )
@@ -722,22 +722,17 @@ def doctor():
             except Exception as e:
                 check("Devices readable", False, f"{type(e).__name__}: {e}")
 
-            if is_service_installed():
-                # The background watcher (signal-mcp receive --watch) holds signal-cli's
-                # receive lock continuously — calling receive here would only fail with
-                # "Receive command cannot be used if messages are already being received",
-                # not tell us anything real. Check the watcher's own liveness instead.
-                check(
-                    "Receive round-trip works", True,
-                    "skipped — background watch service is installed and holds the "
-                    "receive lock; check its own log instead (~/.local/share/signal-mcp/watch.err)",
-                )
-            else:
-                try:
-                    await client.receive_messages(timeout=3)
-                    check("Receive round-trip works", True)
-                except Exception as e:
-                    check("Receive round-trip works", False, f"{type(e).__name__}: {e}")
+            # What this takes off the daemon is stored like any other receive. It is the only way to
+            # tell a daemon that receives by itself, also while the watch service is installed.
+            try:
+                await client.receive(timeout=3, wait_for_lock=10)
+                check("Receive round-trip works", True)
+            except ReceiveBusyError as e:
+                check("Receive round-trip works", True, f"skipped — {e}")
+            except DaemonAutoReceiveError as e:
+                check("Receive round-trip works", False, str(e))
+            except Exception as e:
+                check("Receive round-trip works", False, f"{type(e).__name__}: {e}")
 
         data_dir = get_account_data_dir(account)
         if data_dir is None:
