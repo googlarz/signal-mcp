@@ -50,9 +50,15 @@ def signal_desktop(tmp_path, monkeypatch):
                           COUNTER + len(arrived) if received_at is None else received_at,
                           ALICE, 0, timer, started, extra_json))
 
+    add.source = source
+    signal_desktop.source = source
     yield add
     if getattr(store._thread_local, "conn", None) is not None:
         store._thread_local.conn.close()
+
+
+def _source():
+    return signal_desktop.source
 
 
 def stored():
@@ -83,7 +89,7 @@ def test_an_incremental_sync_reads_only_what_arrived_since(signal_desktop):
     store.delete_conversation_messages(ALICE)
     signal_desktop("new", NOW)
     result = desktop.sync_from_desktop()
-    assert result["total"] == desktop._RECEIVED_OVERLAP + 1  # what was deleted locally stays deleted
+    assert result["total"] == 1  # what was deleted locally stays deleted
     assert result["incremental"] is True and result["since"]
 
 
@@ -100,7 +106,7 @@ def test_a_poisoned_old_mark_gets_one_full_rescan(signal_desktop):
     signal_desktop("skipped for months", NOW - 30 * DAY)
     store.set_meta("desktop_last_sync", str(NOW + 365 * DAY))
     assert desktop.sync_from_desktop()["imported"] == 1
-    assert desktop.sync_from_desktop()["total"] == 1  # the overlap only
+    assert desktop.sync_from_desktop()["total"] == 0  # no overlap back past the first sync
     assert int(store.get_meta("desktop_last_sync")) <= int(time.time() * 1000)
 
 
@@ -122,3 +128,70 @@ def test_expired_messages_are_not_imported_and_the_timer_is_kept(signal_desktop)
     assert got["running"] == (3600, {"expires_in_seconds": 3600, "expires_at": NOW - 1000 + 3_600_000})
     assert got["not read yet"] == (60, {"expires_in_seconds": 60})
     assert got["plain"] == (None, {})
+
+
+# ── what the user deleted stays deleted ──────────────────────────────────────
+
+DELETES = {
+    "clear": lambda: store.clear_store(),
+    "conversation": lambda: store.delete_conversation_messages(ALICE),
+    "prune": lambda: store.prune_old_messages(days=1),
+}
+
+
+@pytest.fixture(params=sorted(DELETES))
+def delete(request):
+    return DELETES[request.param]
+
+
+def test_the_next_syncs_do_not_bring_deleted_messages_back(signal_desktop, delete):
+    signal_desktop("old one", NOW - 3 * DAY)
+    signal_desktop("old two", NOW - 2 * DAY)
+    desktop.sync_from_desktop()
+    delete()
+    desktop.sync_from_desktop()
+    signal_desktop("after", NOW)
+    desktop.sync_from_desktop()
+    desktop.sync_from_desktop()
+    assert stored() == ["after"]
+
+
+@pytest.mark.parametrize("old_mark", [NOW - 2 * DAY + 1000, NOW + 365 * DAY, None],
+                         ids=["upgraded", "poisoned-mark", "never-synced"])
+def test_nor_does_the_first_sync_after_a_delete(signal_desktop, delete, old_mark):
+    signal_desktop("old one", NOW - 3 * DAY)
+    signal_desktop("old two", NOW - 2 * DAY)
+    store.save_messages_batch(desktop._read_messages_from_plain_db(_source(), own_number=OWN))
+    if old_mark:
+        store.set_meta("desktop_last_sync", str(old_mark))
+    delete()
+    signal_desktop("after", int(time.time() * 1000) + 1)
+    desktop.sync_from_desktop()
+    desktop.sync_from_desktop()  # the overlap must not reach back either
+    assert stored() == ["after"]
+
+
+def test_the_first_sync_after_an_upgrade_sets_a_floor(signal_desktop):
+    signal_desktop("deleted under 1.44", NOW - 10 * DAY)
+    store.set_meta("desktop_last_sync", str(NOW - 5 * DAY))
+    desktop.sync_from_desktop()
+    desktop.sync_from_desktop()
+    assert stored() == []
+
+
+def test_a_replaced_desktop_database_is_not_hidden_by_an_old_floor(signal_desktop):
+    store.set_meta("desktop_last_received", str(COUNTER + 1_000_000))
+    store.clear_store()
+    signal_desktop("in the new database", NOW)
+    desktop.sync_from_desktop()  # reads nothing, but learns where the new counter is
+    signal_desktop("next", NOW + 1)
+    desktop.sync_from_desktop()
+    assert "next" in stored()
+
+
+def test_an_explicit_full_import_may_restore(signal_desktop):
+    signal_desktop("old", NOW - DAY)
+    desktop.sync_from_desktop()
+    store.clear_store()
+    desktop.import_from_desktop()
+    assert stored() == ["old"]

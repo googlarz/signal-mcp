@@ -779,14 +779,23 @@ def sync_from_desktop(progress_cb=None, signal_dir: Path | None = None) -> dict:
     """
     cursor = _store.get_meta("desktop_last_received")
     last_sync = _store.get_meta("desktop_last_sync")
+    # set by the store when the user deletes messages: nothing from before then may be imported again
+    floor = _store.get_meta("desktop_delete_floor")
+    deleted_at = _store.get_meta("desktop_deleted_at")
     now_ms = int(time.time() * 1000)
     since_ms = after_received = 0
     if cursor:
         after_received = max(0, int(cursor) - _RECEIVED_OVERLAP)
+        if floor and int(floor) <= int(cursor):  # above the cursor: from a database since replaced
+            after_received = max(after_received, int(floor))
     elif last_sync and int(last_sync) <= now_ms:
         # Before 1.45 the mark was a sender's clock: carry on from it once. A mark in the future
         # has been hiding messages, so that one gets a full rescan instead.
         since_ms = max(0, int(last_sync) - 60_000)
+        if deleted_at:
+            since_ms = max(since_ms, min(int(deleted_at), int(last_sync)))
+    elif deleted_at:  # no usable mark: the rescan starts at the deletion
+        since_ms = int(deleted_at)
 
     result = import_from_desktop(
         progress_cb=progress_cb, signal_dir=signal_dir, since_ms=since_ms, after_received=after_received)
@@ -796,7 +805,11 @@ def sync_from_desktop(progress_cb=None, signal_dir: Path | None = None) -> dict:
     if result.get("max_ts_ms", 0) > 0:
         _store.set_meta("desktop_last_sync", str(min(result["max_ts_ms"], now_ms)))
     if result.get("max_received", 0) > 0:
-        _store.set_meta("desktop_last_received", str(min(result["max_received"], now_ms)))
+        new_cursor = str(min(result["max_received"], now_ms))
+        _store.set_meta("desktop_last_received", new_cursor)
+        if not cursor and (last_sync or deleted_at):
+            # the overlap would otherwise reach back past what this first sync left out
+            _store.set_meta("desktop_delete_floor", new_cursor)
 
     shown = since_ms or (max(0, int(last_sync) - 60_000) if cursor and last_sync else 0)
     result["since"] = datetime.fromtimestamp(shown / 1000).isoformat() if shown else None

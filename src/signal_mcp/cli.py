@@ -869,6 +869,8 @@ def prune(days: int, confirmed: bool):
         click.confirm(f"Delete all locally stored messages older than {days} days?", abort=True)
     deleted = _store.prune_old_messages(days)
     click.echo(f"Deleted {deleted} message(s) older than {days} days.")
+    if deleted:
+        click.echo("If Signal Desktop still has them, only an explicit `signal-mcp import-desktop` brings them back.")
 
 
 # ── import-desktop ────────────────────────────────────────────────────────────
