@@ -231,7 +231,10 @@ Set `SIGNAL_MCP_READONLY=1` in the environment to restrict the server to read-on
 tools (listing, searching, and exporting existing local/remote state). Tools that
 send, edit, delete, or otherwise mutate your Signal account — messages, contacts,
 groups, devices, and settings — are hidden from tool listings and rejected if
-called directly. Useful when connecting an AI client you don't fully trust with
+called directly. `receive_direct` is one of them, reading a conversation or unread
+messages does not mark them read, and `get_attachment` only returns files already
+downloaded. `receive_messages` stays: it fetches new messages into the local
+store. Useful when connecting an AI client you don't fully trust with
 write access to your real Signal account.
 
 ### Approve every send

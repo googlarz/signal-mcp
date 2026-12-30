@@ -55,14 +55,15 @@ app = Server(
 _client: SignalClient | None = None
 
 # Tools that only read/list/search/export existing state — no side effect on the
-# Signal account, contacts, groups, messages, files, or configuration.
+# Signal account, contacts, groups, messages, files, or configuration. In read-only mode
+# get_conversation and get_unread leave messages unread and get_attachment downloads nothing.
 _READ_ONLY_TOOLS = {
     "list_contacts", "list_groups", "get_conversation", "search_messages",
     "get_profile", "get_own_number", "store_stats", "get_unread",
     "list_conversations", "get_user_status", "list_identities", "export_messages",
     "list_sticker_packs", "list_attachments", "get_attachment", "get_sticker",
     "list_accounts", "get_webhook", "find_contact", "list_scheduled_messages",
-    "list_devices", "get_avatar", "receive_messages", "receive_direct", "status",
+    "list_devices", "get_avatar", "receive_messages", "status",
 }
 
 # Values of the on/off variables below that could not be read; serve() refuses to start on any.
@@ -1997,10 +1998,20 @@ TOOLS = [_finished(t) for t in TOOLS]
 _TOOL_NAMES = {t.name for t in TOOLS}
 
 
+# What a tool does differently in read-only mode, added to its listed description
+_READONLY_NOTES = {
+    "get_conversation": "In this server's read-only mode: nothing is marked read.",
+    "get_unread": "In this server's read-only mode: nothing is marked read.",
+    "get_attachment": "In this server's read-only mode: only files already downloaded are returned.",
+}
+
+
 async def _list_tools(ctx: ServerRequestContext, params: RequestParams) -> ListToolsResult:
     tools = TOOLS
     if _READONLY:
         tools = [t for t in tools if t.name in _READ_ONLY_TOOLS]
+        tools = [t.model_copy(update={"description": f"{t.description} {_READONLY_NOTES[t.name]}"})
+                 if t.name in _READONLY_NOTES else t for t in tools]
     if _admin_off():
         tools = [t for t in tools if t.name not in _ADMIN_TOOLS]
     return ListToolsResult(tools=tools)
@@ -2922,6 +2933,11 @@ async def call_tool(
             return _ok(await asyncio.to_thread(client.list_attachments))
 
         elif name == "get_attachment":
+            # the client would fetch a missing file from signal-cli and write it
+            if _READONLY and not any(f["filename"] == arguments["filename"]
+                                     for f in await asyncio.to_thread(client.list_attachments)):
+                return _err("This file is not downloaded yet, and the server is in read-only mode "
+                            "(SIGNAL_MCP_READONLY), so it is not fetched.")
             return _ok(await client.get_attachment(arguments["filename"]))
 
         elif name == "send_story":
@@ -2994,13 +3010,14 @@ async def call_tool(
             messages, total = await asyncio.gather(
                 client.get_conversation(
                     arguments["recipient"], limit=limit, offset=offset, since=since,
+                    mark_read=not _READONLY,
                 ),
                 asyncio.to_thread(
                     _store.count_conversation, arguments["recipient"], since=since,
                     own_number=client.account,
                 ),
             )
-            # client.get_conversation already marks incoming messages as read
+            # client.get_conversation already marks incoming messages as read (not in read-only mode)
             return _ok({
                 "messages": _messages(client, messages),
                 "total": total,
@@ -3151,7 +3168,7 @@ async def call_tool(
             messages = messages[-limit:] if limit else []
             # Mark as read — Claude has now seen these messages
             unread_ids = [m.id for m in messages]
-            if unread_ids:
+            if unread_ids and not _READONLY:
                 await asyncio.to_thread(_store.mark_as_read, unread_ids)
             result: dict = {
                 "messages": _messages(client, messages),
