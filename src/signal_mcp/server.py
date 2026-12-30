@@ -1984,7 +1984,8 @@ TOOLS += [
             "No parameters. Call this (or run `signal-mcp run-scheduled` from cron) after their time; due messages are sent late, never dropped. "
             "The watch service also does it about once a minute, but only if switched on (`signal-mcp receive --watch --send-scheduled`, `signal-mcp install-service --send-scheduled` or SIGNAL_MCP_SEND_SCHEDULED=1; off by default, never when SIGNAL_MCP_CONFIRM_SENDS is on in the watch's environment). "
             "Each due job is sent at most once as a real Signal message: 'sending' while in flight (not cancellable), then 'sent' or 'failed' (failed jobs are not retried; one stuck in 'sending' for 15 minutes is marked 'failed' and never resent). Safe to call when nothing is due. "
-            "Returns {processed: count, results: [{id, status: 'sent', timestamp} or {id, status: 'failed', error}]}. "
+            "Returns {processed: count, results: [{id, status: 'sent', timestamp}, {id, status: 'failed', error} or "
+            "{id, status: 'pending', error} when the daemon cannot be reached: not sent, tried again next time]}. "
             "Use schedule_message to add jobs and list_scheduled_messages to inspect them."
         ),
         inputSchema={"type": "object", "properties": {}},
@@ -3698,8 +3699,7 @@ async def call_tool(
     except SignalError as e:
         message = str(e)
         if "trust_identity" in message and (reason := _admin_off()):
-            message += (f" (trust_identity is disabled on this server: {reason}. To do it yourself in a "
-                        f"terminal: {_ADMIN_BY_HAND['trust_identity']}.)")
+            message += f" (trust_identity is disabled on this server: {reason}.)"
         return _err(message)
     except Exception as e:
         return _err(f"Unexpected error: {e}")

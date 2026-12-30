@@ -1270,11 +1270,25 @@ def set_webhook(url: str | None):
     Examples:
       signal-mcp set-webhook http://localhost:8080/signal  # set
       signal-mcp set-webhook                               # clear
+
+    A host that is not this computer must be listed in SIGNAL_MCP_WEBHOOK_HOSTS, here and for the
+    watch service.
     """
     from .config import set_webhook_url
+    from .webhook import check_webhook_url
+    local = True
+    if url:
+        try:
+            local = check_webhook_url(url)
+        except ValueError as e:
+            click.echo(f"Error: {e} Nothing was changed.", err=True)
+            sys.exit(1)
     set_webhook_url(url)
     if url:
         click.echo(f"Webhook set: {url}")
+        if not local:
+            click.echo("This host is not on this computer: the watch service needs it in "
+                       "SIGNAL_MCP_WEBHOOK_HOSTS too, or it will not post.", err=True)
     else:
         click.echo("Webhook cleared.")
 

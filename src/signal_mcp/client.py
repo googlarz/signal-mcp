@@ -383,10 +383,15 @@ def group_update_params(
     return params
 
 
+_TRUST_HOW = (
+    "Check the safety number with the contact, then trust it: `signal-cli -a ACCOUNT trust NUMBER -v "
+    "SAFETY_NUMBER` with the daemon stopped, or the trust_identity tool where the server runs with "
+    "SIGNAL_MCP_ADMIN_TOOLS=1."
+)
 _SIGNAL_ERROR_HINTS: list[tuple[str, str]] = [
-    ("untrusted identity", "The contact's device may have changed. Use trust_identity to resolve."),
-    ("unverified identity", "The contact's device may have changed. Use trust_identity to resolve."),
-    ("identity key mismatch", "Safety number changed. Use trust_identity to verify and continue."),
+    ("untrusted identity", f"The contact's device may have changed. {_TRUST_HOW}"),
+    ("unverified identity", f"The contact's device may have changed. {_TRUST_HOW}"),
+    ("identity key mismatch", f"Safety number changed. {_TRUST_HOW}"),
     ("rate limit", "Signal rate limit reached — wait a minute before sending more messages."),
     ("not a member", "You are not a member of this group. Use list_groups to verify group IDs."),
     ("invalid number", "Phone number not registered on Signal. Verify with get_profile first."),

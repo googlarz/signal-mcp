@@ -5,7 +5,7 @@
 #   docker compose up
 #
 # First-time account linking (run once):
-#   docker compose run --rm signal-mcp signal-cli link --name "MyServer"
+#   docker compose run --rm --entrypoint signal-cli signal-mcp link --name "MyServer"
 #   # Scan the QR code on your phone, then Ctrl+C when done.
 #
 # After linking, start the MCP server:
