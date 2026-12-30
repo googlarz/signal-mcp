@@ -1835,7 +1835,7 @@ class SignalClient:
             return self._apply_edit(data, edit, sent if sent.get("editMessage") else None)
         if self._apply_delete(envelope):
             return None
-        msg = self._parse_envelope(envelope)
+        msg = self._parse_envelope(envelope, dedup=True)
         if msg and not msg.receipt_type and not _store.save_message(msg, self.account):
             return None
         return msg
@@ -1949,7 +1949,9 @@ class SignalClient:
             return None
         return self._handle_envelope(envelope)
 
-    def _parse_envelope(self, envelope: dict) -> Message | None:
+    def _parse_envelope(self, envelope: dict, dedup: bool = False) -> Message | None:
+        """The message in *envelope*, its attachments copied. dedup: don't copy what the stored
+        copy of the message already has."""
         data = envelope.get("envelope", envelope)
         sender = data.get("source", "") or data.get("sourceNumber", "")
         ts_ms = data.get("timestamp", 0)
@@ -1980,21 +1982,20 @@ class SignalClient:
             sender = self.account  # it was sent by us
             ts_ms = sent.get("timestamp", ts_ms)
             recipient = sent.get("destination") or sent.get("destinationNumber")
-            attachments = self._parse_attachments(data_message)
             quote = data_message.get("quote") or {}
-            return Message(
+            msg = Message(
                 id=str(ts_ms),
                 sender=sender,
                 recipient=recipient,
                 body=data_message.get("message", "") or "",
                 timestamp=datetime.fromtimestamp(ts_ms / 1000),
-                attachments=attachments,
                 group_id=data_message.get("groupInfo", {}).get("groupId"),
                 quote_id=str(quote["id"]) if quote.get("id") else None,
                 is_read=True,  # sent by us, already "read"
                 expires_in_seconds=data_message.get("expiresInSeconds") or None,
                 extras=_parse_extras(data_message),
             )
+            return self._with_attachments(msg, data_message, dedup)
 
         data_message = data.get("dataMessage")
         if not data_message:
@@ -2006,24 +2007,29 @@ class SignalClient:
                 or data_message.get("adminDelete")):
             return None
 
-        attachments = self._parse_attachments(data_message)
         ts_ms = data_message.get("timestamp", ts_ms)
         quote = data_message.get("quote") or {}
-        return Message(
+        msg = Message(
             id=str(ts_ms),
             sender=sender,
             body=data_message.get("message", "") or "",
             timestamp=datetime.fromtimestamp(ts_ms / 1000),
-            attachments=attachments,
             group_id=data_message.get("groupInfo", {}).get("groupId"),
             quote_id=str(quote["id"]) if quote.get("id") else None,
             expires_in_seconds=data_message.get("expiresInSeconds") or None,
             view_once=bool(data_message.get("viewOnce", False)),
             extras=_parse_extras(data_message),
         )
+        return self._with_attachments(msg, data_message, dedup)
 
-    def _parse_attachments(self, data_message: dict) -> list[Attachment]:
-        """Extract and copy attachments from a dataMessage/sentMessage dict."""
+    def _with_attachments(self, msg: Message, data_message: dict, dedup: bool) -> Message:
+        if data_message.get("attachments"):
+            have = _store.stored_attachment_paths(msg, self.account) if dedup else set()
+            msg.attachments = self._parse_attachments(data_message, have)
+        return msg
+
+    def _parse_attachments(self, data_message: dict, have: set[str] = frozenset()) -> list[Attachment]:
+        """Extract and copy attachments from a dataMessage/sentMessage dict, except the files in *have*."""
         attachments = []
         for att in data_message.get("attachments", []):
             # signal-cli's "filename" is the sender's original file name, not a path;
@@ -2033,11 +2039,14 @@ class SignalClient:
             if att_id:
                 name = Path(att_id).name
                 dest = ensure_attachment_dir() / name
-                try:
-                    shutil.copy2(SIGNAL_CLI_ATTACHMENTS_DIR / name, dest)
+                if str(dest) in have and dest.exists():
                     local_path = str(dest)
-                except OSError:
-                    logger.warning("Failed to copy attachment %r into %s", name, dest)
+                else:
+                    try:
+                        shutil.copy2(SIGNAL_CLI_ATTACHMENTS_DIR / name, dest)
+                        local_path = str(dest)
+                    except OSError:
+                        logger.warning("Failed to copy attachment %r into %s", name, dest)
             attachments.append(Attachment(
                 content_type=att.get("contentType", "application/octet-stream"),
                 filename=att.get("filename") or "",

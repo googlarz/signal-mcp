@@ -10,6 +10,7 @@ import sqlite3
 import stat
 import threading
 import time
+import unicodedata
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -251,8 +252,9 @@ def _find_twins(conn: sqlite3.Connection) -> list[tuple[sqlite3.Row, sqlite3.Row
             for other in others:
                 if (other["id"] not in used and other["sender"] == sent["sender"]
                         and other["body"].strip() == sent["body"].strip()
-                        and _same_message((sent["sender"], sent["recipient"], sent["group_id"]),
-                                          (other["sender"], other["recipient"], other["group_id"]), "")):
+                        and _same_message((sent["sender"], sent["recipient"], sent["group_id"], sent["body"]),
+                                          (other["sender"], other["recipient"], other["group_id"],
+                                           other["body"]), "")):
                     used.add(other["id"])
                     pairs.append(tuple(sorted((sent, other), key=lambda r: r["row_no"])))
                     break
@@ -324,12 +326,10 @@ def _merge_twin(conn: sqlite3.Connection, keep: sqlite3.Row, drop: sqlite3.Row) 
         (keep["recipient"] or drop["recipient"], keep["quote_id"] or drop["quote_id"],
          json.dumps(extras) if extras else None, max(keep["is_read"], drop["is_read"]), keep["id"]),
     )
-    conn.execute(
-        "UPDATE attachments SET message_id = ? WHERE message_id = ? AND (content_type, filename)"
-        " NOT IN (SELECT content_type, filename FROM attachments WHERE message_id = ?)",
-        (keep["id"], drop["id"], keep["id"]),
-    )
+    attachments = [Attachment(**dict(row)) for row in conn.execute(
+        "SELECT content_type, filename, local_path, size FROM attachments WHERE message_id = ?", (drop["id"],))]
     conn.execute("DELETE FROM attachments WHERE message_id = ?", (drop["id"],))
+    _add_attachments(conn, keep["id"], attachments)
     conn.execute("DELETE FROM messages WHERE id = ?", (drop["id"],))
 
 
@@ -364,20 +364,81 @@ def _differ(a: str | None, b: str | None) -> bool:
     return any(p.fullmatch(a or "") and p.fullmatch(b or "") and a.lower() != b.lower() for p in _COMPARABLE)
 
 
-def _same_message(a: tuple, b: tuple, own_number: str) -> bool:
-    """Whether two (sender, recipient, group_id) with one timestamp are one message.
+_LONG_BODY = 1900  # bytes: Signal cuts a longer message's body at 2 KiB and attaches the whole text
 
-    Yes unless provably not: a live capture names an author by number and a Signal Desktop import
-    names the same one by UUID, so identifiers of different kinds must not count as two people.
+
+def _same_text(a: str | None, b: str | None) -> bool:
+    """Whether two bodies can be one message's: either is empty, or they differ only in whitespace,
+    Unicode form, mention placeholders or the cut of a long message."""
+    a, b = (" ".join(unicodedata.normalize("NFC", t or "").replace("\ufffc", " ").split()) for t in (a, b))
+    if not a or not b:
+        return True
+    short, long = sorted((a, b), key=len)
+    return short == long or (len(short.encode()) >= _LONG_BODY and long.startswith(short))
+
+
+def _same_message(a: tuple, b: tuple, own_number: str) -> bool:
+    """Whether two (sender, recipient, group_id, body) with one timestamp are one message.
+
+    A live capture names an author by number and a Signal Desktop import may name the same one by
+    UUID. Identifiers of different kinds therefore prove nothing either way, and the text decides.
+    Identical names need no text: an edited message is still that message.
     """
-    (a_from, a_to, a_group), (b_from, b_to, b_group) = a, b
+    (a_from, a_to, a_group, a_body), (b_from, b_to, b_group, b_body) = a, b
     if (a_group or None) != (b_group or None):
         return False
     if own_number and (a_from in (own_number, "me")) != (b_from in (own_number, "me")):
         return False
     if _differ(a_from, b_from):
         return False
-    return bool(a_group) or not _differ(a_to, b_to)  # a recipient is only set on what we sent
+    if not a_group and _differ(a_to, b_to):  # a recipient is only set on what we sent
+        return False
+
+    def one_name(x, y):
+        return (x or "").lower() == (y or "").lower() or bool(own_number) and {x, y} <= {own_number, "me"}
+
+    if one_name(a_from, b_from) and (a_group or not (a_to and b_to) or one_name(a_to, b_to)):
+        return True
+    return _same_text(a_body, b_body)
+
+
+def _find_same(conn: sqlite3.Connection, msg: Message, own_number: str) -> str | None:
+    """The id of the row that already holds *msg*, or None."""
+    identity = (msg.sender, msg.recipient, msg.group_id, msg.body)
+    for row in conn.execute("SELECT id, sender, recipient, group_id, body FROM messages WHERE timestamp = ?",
+                            (int(msg.timestamp.timestamp() * 1000),)):
+        if _same_message(identity, tuple(row)[1:], own_number):
+            return row["id"]
+    return None
+
+
+def stored_attachment_paths(msg: Message, own_number: str = "") -> set[str]:
+    """The files already recorded for the stored copy of *msg*, so they are not copied again."""
+    init_db()
+    with _db() as conn:
+        if not (message_id := _find_same(conn, msg, own_number)):
+            return set()
+        return {r["local_path"] for r in conn.execute(
+            "SELECT local_path FROM attachments WHERE message_id = ?", (message_id,)) if r["local_path"]}
+
+
+def _add_attachments(conn: sqlite3.Connection, message_id: str, attachments: list[Attachment]) -> None:
+    """Give a stored message the files another copy of it has (a Signal Desktop import has none).
+    A record counts as there when name, type and path agree; one without a path gets filled in."""
+    for att in attachments:
+        same = (message_id, att.content_type, att.filename)
+        if conn.execute(
+                "SELECT 1 FROM attachments WHERE message_id = ? AND content_type = ? AND filename = ?"
+                " AND (local_path IS ? OR ? IS NULL)", (*same, att.local_path, att.local_path)).fetchone():
+            continue
+        if att.local_path and conn.execute(
+                "UPDATE attachments SET local_path = ?, size = COALESCE(size, ?) WHERE id ="
+                " (SELECT id FROM attachments WHERE message_id = ? AND content_type = ? AND filename = ?"
+                " AND local_path IS NULL LIMIT 1)", (att.local_path, att.size, *same)).rowcount:
+            continue
+        conn.execute(
+            "INSERT INTO attachments (message_id, content_type, filename, local_path, size) VALUES (?,?,?,?,?)",
+            (*same, att.local_path, att.size))
 
 
 def _insert(conn: sqlite3.Connection, msg: Message, own_number: str) -> bool:
@@ -386,10 +447,9 @@ def _insert(conn: sqlite3.Connection, msg: Message, own_number: str) -> bool:
     The caller holds the write lock, so nothing can slip in between the look-up and the insert.
     """
     ts = int(msg.timestamp.timestamp() * 1000)
-    identity = (msg.sender, msg.recipient, msg.group_id)
-    for row in conn.execute("SELECT sender, recipient, group_id FROM messages WHERE timestamp = ?", (ts,)):
-        if _same_message(identity, tuple(row), own_number):
-            return False
+    if stored := _find_same(conn, msg, own_number):
+        _add_attachments(conn, stored, msg.attachments)
+        return False
     new_id = msg.id
     if new_id == str(ts):  # another message of this millisecond may hold it
         n = 1
@@ -746,8 +806,10 @@ def clear_store() -> int:
     """Delete ALL locally stored messages and attachments. Returns count deleted."""
     init_db()
     with _db(immediate=True) as conn:
-        _after_user_delete(conn)
         count = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        if count == 0:
+            return 0
+        _after_user_delete(conn)
         conn.execute("DELETE FROM attachments")
         conn.execute("DELETE FROM messages")
         # Rebuild FTS index (content table is now empty)
@@ -761,10 +823,10 @@ def delete_conversation_messages(recipient: str, own_number: str = "") -> int:
     _where, params = _conversation_where(recipient, own_number)
     params = tuple(params)
     with _db(immediate=True) as conn:
-        _after_user_delete(conn)
         count = conn.execute(f"SELECT COUNT(*) FROM messages WHERE {_where}", params).fetchone()[0]
         if count == 0:
             return 0
+        _after_user_delete(conn)
         conn.execute(
             f"DELETE FROM attachments WHERE message_id IN (SELECT id FROM messages WHERE {_where})",
             params,
@@ -869,12 +931,12 @@ def prune_old_messages(days: int = 180) -> int:
     init_db()
     cutoff_ms = int((datetime.now().timestamp() - days * 86400) * 1000)
     with _db(immediate=True) as conn:
-        _after_user_delete(conn)
         count = conn.execute(
             "SELECT COUNT(*) FROM messages WHERE timestamp < ?", (cutoff_ms,)
         ).fetchone()[0]
         if count == 0:
             return 0
+        _after_user_delete(conn)
         conn.execute(
             "DELETE FROM attachments WHERE message_id IN (SELECT id FROM messages WHERE timestamp < ?)",
             (cutoff_ms,),

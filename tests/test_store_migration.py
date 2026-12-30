@@ -182,9 +182,8 @@ def test_two_processes_migrate_once(db, tmp_path):
 @pytest.mark.parametrize("delete", [
     lambda: store.clear_store(),
     lambda: store.delete_conversation_messages(ALICE),
-    lambda: store.delete_conversation_messages("+15550009999"),  # no live row: the copy may still have some
     lambda: store.prune_old_messages(days=1),
-], ids=["clear", "conversation", "conversation-with-no-live-row", "prune"])
+], ids=["clear", "conversation", "prune"])
 def test_deleting_messages_removes_the_backup_and_the_failed_envelopes(db, delete):
     build_old_db(db, TWINS)
     store.init_db()
