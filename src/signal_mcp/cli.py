@@ -248,6 +248,7 @@ def receive(watch: bool, timeout: int, interval: int, as_json: bool, webhook_url
             else:
                 from .desktop import (sync_from_desktop, db_fingerprint, SIGNAL_DB,
                                       DesktopImportBusy, DesktopImportError)
+                _config.private_logs()  # a service installed before 1.45 left them readable by others
                 use_desktop = SIGNAL_DB.exists()
                 imported_state = None  # Desktop DB fingerprint at the last successful import
                 if not as_json:
@@ -1087,8 +1088,8 @@ def install_service(send_scheduled: bool):
         watch_args.append("--send-scheduled")
     signal_cli = shutil.which("signal-cli")
     service_path = _service_path(signal_cli, binary_args)
-    log_dir = Path.home() / ".local" / "share" / "signal-mcp"
-    log_dir.mkdir(parents=True, exist_ok=True)
+    log_dir = _config.STATE_DIR
+    _config.private_logs(create=True)
     if signal_cli is None:
         click.echo("Warning: signal-cli not found on PATH, so the service can't start it. "
                    "Install signal-cli, then rerun: signal-mcp install-service")

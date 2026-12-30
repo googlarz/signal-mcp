@@ -664,7 +664,7 @@ def _keep_errors(pipe) -> None:
     """
     out = None
     try:
-        _config.DAEMON_ERR_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _config.private_dir(_config.DAEMON_ERR_FILE.parent)
         out = os.open(_config.DAEMON_ERR_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
     except OSError:
         pass
@@ -828,7 +828,7 @@ def _keep_failed_envelope(raw: str, why: Exception) -> None:
     path = _config.FAILED_ENVELOPES_FILE
     line = (raw.rstrip("\n") + "\n").encode()
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
+        _config.private_dir(path.parent)
         if (path.stat().st_size if path.exists() else 0) + len(line) > _FAILED_ENVELOPES_CAP:
             logger.error("could not process an incoming envelope (%s), and %s is full: it is lost",
                          type(why).__name__, path)

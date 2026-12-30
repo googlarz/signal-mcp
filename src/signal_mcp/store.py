@@ -47,7 +47,7 @@ def _connect() -> sqlite3.Connection:
     conn = getattr(_thread_local, "conn", None)
     if conn is not None:
         return conn
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    _config.private_dir(DB_PATH.parent)
     conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=5000")  # first: every statement below may have to wait

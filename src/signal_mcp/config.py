@@ -10,6 +10,8 @@ import zipfile
 from contextlib import contextmanager
 from pathlib import Path
 
+# signal-mcp's own folder: message store, locks, settings, logs. Owner-only.
+STATE_DIR = Path.home() / ".local" / "share" / "signal-mcp"
 DAEMON_PORT = 7583
 DAEMON_URL = f"http://localhost:{DAEMON_PORT}/api/v1/rpc"
 ATTACHMENT_DIR = Path.home() / "Downloads" / "signal-attachments"
@@ -61,7 +63,47 @@ def env_flag(name: str, default: bool = False) -> bool:
 STAGING_DIR = Path.home() / ".local" / "share" / "signal-mcp" / "staging"
 
 
+def private_dir(path: Path) -> Path:
+    """Create a folder of ours owner-only, and tighten one an older version left open."""
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        path.chmod(0o700)
+    except OSError:
+        pass
+    return path
+
+
+def write_private(path: Path, text: str) -> None:
+    """Write a state file only the owner can read."""
+    private_dir(path.parent)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as f:
+        try:
+            path.chmod(0o600)  # an existing file keeps its old mode through open()
+        except OSError:
+            pass
+        f.write(text)
+
+
+def private_logs(create: bool = False) -> None:
+    """Keep the watch service's logs, which name people and quote messages, to the owner.
+
+    create: make them now, so the service manager appends to private files rather than creating
+    world-readable ones.
+    """
+    private_dir(STATE_DIR)
+    for name in ("watch.log", "watch.err"):
+        path = STATE_DIR / name
+        try:
+            if create:
+                os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600))
+            path.chmod(0o600)
+        except OSError:
+            pass
+
+
 def ensure_staging_dir() -> Path:
+    private_dir(STAGING_DIR.parent)
     STAGING_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
     STAGING_DIR.chmod(0o700)
     return STAGING_DIR
@@ -275,8 +317,7 @@ def ensure_attachment_dir() -> Path:
 
 
 def save_daemon_pid(pid: int) -> None:
-    DAEMON_PID_FILE.parent.mkdir(parents=True, exist_ok=True)
-    DAEMON_PID_FILE.write_text(str(pid))
+    write_private(DAEMON_PID_FILE, str(pid))
 
 
 def read_daemon_pid() -> int | None:
@@ -331,7 +372,7 @@ def _unlock(fd: int) -> None:
 @contextmanager
 def file_lock(path: Path, wait: float = 0.0, record_pid: bool = True):
     """Hold the lock on *path*, trying for *wait* seconds; raises LockBusy. Not reentrant."""
-    path.parent.mkdir(parents=True, exist_ok=True)
+    private_dir(path.parent)
     fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         deadline = time.monotonic() + wait
@@ -403,8 +444,7 @@ def get_webhook_url() -> str | None:
 
 def set_webhook_url(url: str | None) -> None:
     """Persist (or clear) the webhook URL in the config file."""
-    WEBHOOK_CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
     if url:
-        WEBHOOK_CONFIG_FILE.write_text(json.dumps({"url": url}, indent=2))
+        write_private(WEBHOOK_CONFIG_FILE, json.dumps({"url": url}, indent=2))
     else:
         WEBHOOK_CONFIG_FILE.unlink(missing_ok=True)
