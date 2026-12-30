@@ -1,6 +1,7 @@
 """MCP server exposing all Signal tools to Claude."""
 
 import asyncio
+import contextlib
 import csv
 import hashlib
 import hmac
@@ -11,6 +12,8 @@ import re
 import secrets
 import stat
 import subprocess
+import sys
+import time
 import unicodedata
 from datetime import datetime
 from pathlib import Path
@@ -39,6 +42,7 @@ from .client import (
 )
 from .config import check_signal_cli_version, is_service_installed, lock_is_live
 from .tool_annotations import annotations_for
+from .webhook import check_webhook_url
 from . import __version__, config as _config, desktop as _desktop, mac_dialog as _mac_dialog, store as _store
 
 app = Server(
@@ -54,42 +58,87 @@ app = Server(
 _client: SignalClient | None = None
 
 # Tools that only read/list/search/export existing state — no side effect on the
-# Signal account, contacts, groups, messages, files, or configuration.
+# Signal account, contacts, groups, messages, files, or configuration. In read-only mode
+# get_conversation and get_unread leave messages unread and get_attachment downloads nothing.
 _READ_ONLY_TOOLS = {
     "list_contacts", "list_groups", "get_conversation", "search_messages",
     "get_profile", "get_own_number", "store_stats", "get_unread",
     "list_conversations", "get_user_status", "list_identities", "export_messages",
     "list_sticker_packs", "list_attachments", "get_attachment", "get_sticker",
     "list_accounts", "get_webhook", "find_contact", "list_scheduled_messages",
-    "list_devices", "get_avatar", "receive_messages", "receive_direct", "status",
+    "list_devices", "get_avatar", "receive_messages", "status",
 }
 
-_READONLY = os.environ.get("SIGNAL_MCP_READONLY", "").lower() in ("1", "true", "yes")
+# Values of the on/off variables below that could not be read; serve() refuses to start on any.
+_FLAG_ERRORS: list[str] = []
 
-# SIGNAL_MCP_NO_ADMIN_TOOLS=1: hide and reject the tools that change who controls the account
-# or where messages go. Off by default.
-_NO_ADMIN_TOOLS = os.environ.get("SIGNAL_MCP_NO_ADMIN_TOOLS", "").lower() in ("1", "true", "yes")
+
+def _flag(name: str, safe: bool) -> bool:
+    """The environment switch *name*; *safe*, the restrictive side, for a value that says neither."""
+    try:
+        return _config.env_flag(name)
+    except ValueError as e:
+        _FLAG_ERRORS.append(str(e))
+        return safe
+
+
+_READONLY = _flag("SIGNAL_MCP_READONLY", True)
+
+# The tools that change who controls the account or where messages go. Hidden and rejected unless
+# SIGNAL_MCP_ADMIN_TOOLS=1; even then each call needs the human's approval. SIGNAL_MCP_NO_ADMIN_TOOLS=1
+# switches them off whatever the other says.
+_ADMIN_TOOLS_ENABLED = _flag("SIGNAL_MCP_ADMIN_TOOLS", False)
+_NO_ADMIN_TOOLS = _flag("SIGNAL_MCP_NO_ADMIN_TOOLS", True)
 _ADMIN_TOOLS = {
     "add_device", "remove_device", "start_change_number", "finish_change_number", "set_pin",
     "remove_pin", "trust_identity", "set_webhook",
 }
+# What a human runs instead when this server cannot ask them. ACCOUNT is their own number; signal-cli
+# needs the daemon stopped (`signal-mcp stop`) to use the account.
+_ADMIN_BY_HAND = {
+    "add_device": "`signal-cli -a ACCOUNT addDevice --uri URI`",
+    "remove_device": "`signal-cli -a ACCOUNT removeDevice -d DEVICE_ID`",
+    "start_change_number": "`signal-cli -a ACCOUNT startChangeNumber NEW_NUMBER`",
+    "finish_change_number": "`signal-cli -a ACCOUNT finishChangeNumber NEW_NUMBER -v CODE`",
+    "set_pin": "`signal-cli -a ACCOUNT setPin PIN`",
+    "remove_pin": "`signal-cli -a ACCOUNT removePin`",
+    "trust_identity": "`signal-cli -a ACCOUNT trust NUMBER -v SAFETY_NUMBER`",
+    "set_webhook": "`signal-mcp set-webhook URL`",
+}
 
-# SIGNAL_MCP_CONFIRM_SENDS=1: tools that deliver content to other people (messages, group and
-# profile text, a webhook, a public sticker pack) first ask the human outside the model: through MCP
+
+def _admin_off() -> str | None:
+    """Why the account-control tools are off, else None."""
+    if _NO_ADMIN_TOOLS:
+        return "SIGNAL_MCP_NO_ADMIN_TOOLS is set"
+    if not _ADMIN_TOOLS_ENABLED:
+        return "SIGNAL_MCP_ADMIN_TOOLS is not set to 1"
+    return None
+
+# SIGNAL_MCP_CONFIRM_SENDS=1: tools that reach other people (messages, group and profile text,
+# reactions, receipts, votes, deletions, timers), a webhook or a public sticker pack first ask the human outside the model: through MCP
 # elicitation, or, if the client lacks it, a native macOS dialog. Otherwise the call is refused.
-_CONFIRM_SENDS = os.environ.get("SIGNAL_MCP_CONFIRM_SENDS", "").lower() in ("1", "true", "yes")
+_CONFIRM_SENDS = _flag("SIGNAL_MCP_CONFIRM_SENDS", True)
 _CONFIRM_TOOLS = {
     "send_message", "send_group_message", "send_note_to_self", "send_story", "send_attachment",
     "send_group_attachment", "send_sticker", "send_group_sticker", "run_scheduled_messages",
     "edit_message", "create_poll", "schedule_message", "create_group", "update_group",
     "update_profile", "set_webhook", "upload_sticker_pack",
+    # a number or emoji chosen by the model reaches someone else through these too
+    "react_to_message", "send_read_receipt", "vote_poll", "set_expiration_timer", "terminate_poll",
+    "pin_message", "unpin_message", "delete_message", "delete_group_message", "admin_delete_message",
+    # renames a contact, and that name is shown in later approval questions
+    "update_contact",
+    # members and contacts see these: who is in a group and runs it, your username, your receipts
+    "leave_group", "terminate_group", "update_account", "update_configuration",
 }
 
 # Approvals asked by returning InputRequiredResult (connections without a server-to-client request
-# channel): nonce -> (tag, call, attached file state). Each is answered at most once.
+# channel): nonce -> (tag, call, attached file state, when asked). Each is answered at most once.
 _APPROVAL_KEY = secrets.token_bytes(32)
 _MAX_PENDING_APPROVALS = 100
-_pending_approvals: dict[str, tuple[str, str, list]] = {}
+_APPROVAL_SECONDS = 600  # an older yes is asked for again
+_pending_approvals: dict[str, tuple[str, str, list, tuple[float, float]]] = {}
 _APPROVAL_SCHEMA = {
     "type": "object",
     "properties": {"approve": {"type": "boolean", "title": "Approve"}},
@@ -1417,7 +1466,8 @@ TOOLS = [
             "fingerprint, safetyNumber, scannableSafetyNumber, trustLevel and addedTimestamp (epoch ms). trustLevel is "
             "TRUSTED_VERIFIED (manually verified), TRUSTED_UNVERIFIED (trusted on first use) or UNTRUSTED (key changed; "
             "sending is blocked until re-trusted). Use it when Signal reports 'safety number changed' or before "
-            "trust_identity; it does not change trust itself."
+            "trust_identity (available only if the server was started with SIGNAL_MCP_ADMIN_TOOLS=1); it does "
+            "not change trust itself."
         ),
         inputSchema={
             "type": "object",
@@ -1828,9 +1878,10 @@ TOOLS += [
         description=(
             "Save or clear the webhook URL that signal-mcp's background receiver (signal-mcp receive --watch, run by install-service) POSTs every incoming message to. "
             "url (optional): an http(s) URL such as 'http://localhost:5678/webhook/signal'; omit it or pass null/empty to clear. "
+            "Only this computer is accepted (localhost or a loopback address such as 127.0.0.1 or ::1, no user name or password) unless the owner listed the host in SIGNAL_MCP_WEBHOOK_HOSTS; redirects are not followed. "
             "Stored in ~/.local/share/signal-mcp/webhook.json; the receiver reads it at startup, so restart the service for a change to apply. The SIGNAL_MCP_WEBHOOK environment variable overrides it. "
             "Payload: JSON {event: 'message', timestamp, sender, recipient, group_id, body, quote_id, attachments, is_read, receipt_type, expires_in_seconds, view_once}. "
-            "Returns {status: 'webhook set', url} or {status: 'webhook cleared'}. Use get_webhook to check the value in effect."
+            "Returns {status: 'webhook set', url} (with a note for a listed host) or {status: 'webhook cleared'}. Use get_webhook to check the value in effect."
         ),
         inputSchema={
             "type": "object",
@@ -1944,6 +1995,8 @@ def _finished(tool: Tool) -> Tool:
     update: dict = {"annotations": annotations_for(tool.name)}
     if tool.name in _MESSAGE_TOOLS:
         update["description"] = tool.description + " Null and empty message fields are omitted."
+    if tool.name in _ADMIN_TOOLS:
+        update["description"] = tool.description + " The user is asked to approve every call."
     return tool.model_copy(update=update)
 
 
@@ -1952,11 +2005,21 @@ TOOLS = [_finished(t) for t in TOOLS]
 _TOOL_NAMES = {t.name for t in TOOLS}
 
 
+# What a tool does differently in read-only mode, added to its listed description
+_READONLY_NOTES = {
+    "get_conversation": "In this server's read-only mode: nothing is marked read.",
+    "get_unread": "In this server's read-only mode: nothing is marked read.",
+    "get_attachment": "In this server's read-only mode: only files already downloaded are returned.",
+}
+
+
 async def _list_tools(ctx: ServerRequestContext, params: RequestParams) -> ListToolsResult:
     tools = TOOLS
     if _READONLY:
         tools = [t for t in tools if t.name in _READ_ONLY_TOOLS]
-    if _NO_ADMIN_TOOLS:
+        tools = [t.model_copy(update={"description": f"{t.description} {_READONLY_NOTES[t.name]}"})
+                 if t.name in _READONLY_NOTES else t for t in tools]
+    if _admin_off():
         tools = [t for t in tools if t.name not in _ADMIN_TOOLS]
     return ListToolsResult(tools=tools)
 
@@ -1974,11 +2037,17 @@ _DEST_BY_TOOL = {
     "send_story": ("group_id",),
     "send_note_to_self": (),
     "update_group": ("group_id",),
+    "send_read_receipt": ("sender",),
+    "update_contact": ("number",),
+    "delete_message": ("recipient",),
+    "delete_group_message": ("group_id",),
+    "admin_delete_message": ("group_id",),
 }
 _CONTENT_KEYS = ("message", "path", "paths", "attachments", "pack_id", "question")
 _PREVIEW_LABELS = {
     "message": "Text", "caption": "Caption", "quote_message": "Quoting", "question": "Poll question",
     "preview_url": "Link preview URL", "pack_id": "Sticker pack", "sticker_id": "Sticker",
+    "admins": "New admin", "votes": "votes (counted from 0)",
 }
 _FILE_LABELS = {
     "path": "Attachment", "paths": "Attachment", "attachments": "Attachment",
@@ -1986,7 +2055,7 @@ _FILE_LABELS = {
 }
 _MEMBER_KEYS = (
     "members", "add_members", "remove_members", "add_admins", "remove_admins", "ban_members",
-    "unban_members",
+    "unban_members", "admins",
 )
 # Preview order: people and files, then short options, then text, then anything long.
 _FIRST_KEYS = (*_MEMBER_KEYS, *_FILE_LABELS)
@@ -2037,16 +2106,27 @@ def _indented(value) -> str:
     return "\n    ".join(_visible(line) for line in str(value).splitlines())
 
 
+def _quoted(value: str, limit: int = 80) -> str:
+    """Text written by someone else, as one bounded line in quotes it cannot close."""
+    return '"' + _visible(" ".join(value.split())[:limit]).replace('"', "'") + '"'
+
+
 def _named(ident) -> str:
-    """The raw number or group id, followed by its name when local data knows one."""
+    """The raw number or group id, followed by its name when local data knows one, and by where that
+    name comes from: other people choose their own profile names."""
     text = _indented(ident)
     try:
         client = get_client()
-        for name in (client.resolve_name(ident), client.resolve_group_name(ident),
-                     _store.get_conversation_names().get(ident)):
+        for name, source in (
+            (client.resolve_name(ident), None),
+            (client.resolve_group_name(ident), "group name"),
+            (_store.get_conversation_names().get(ident), "name from local history, may be self-chosen"),
+        ):
             if isinstance(name, str) and name.strip() and name != ident:
-                # profile names are chosen by other people: one line, bounded length
-                return f"{text} ({_indented(' '.join(name.split())[:80])})"
+                if source is None:
+                    source = ("your contact name" if client.name_source(ident) == "contact"
+                              else "profile name they chose")
+                return f"{text} ({source}: {_quoted(name)})"
     except Exception:  # a name is a convenience; the raw id is what gets approved
         pass
     return text
@@ -2206,9 +2286,243 @@ def _file_state(arguments: dict, extra: list[str] | tuple = ()) -> list[tuple]:
     return state
 
 
+# Approved files are sent from a private copy, so rewriting the original afterwards changes nothing.
+# A sticker manifest's folder is not copied: it is compared again just before the upload.
+_STAGE_MAX_AGE = 3600  # seconds: a send is over long before; older copies are a killed process's
+
+
+class _FileChanged(Exception):
+    """A file no longer holds what was approved."""
+
+
+def _stage_file(real: str, digest: str | None, made: list[Path]) -> str:
+    """A read-only copy of *real* in a folder of its own, checked to hold the approved bytes."""
+    # the client lets any staged file through, so the original has to pass its rule here
+    _config.validate_send_path(real)
+    binary = getattr(os, "O_BINARY", 0)  # Windows
+    # not blocking and not following a link: the file may have been swapped since it was checked
+    source = os.open(real, os.O_RDONLY | binary | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(source).st_mode):
+            raise ValueError(f"'{real}' is not a file")
+        folder = _config.ensure_staging_dir() / secrets.token_hex(16)
+        folder.mkdir(mode=0o700)
+        made.append(folder)
+        copy = folder / os.path.basename(real)
+        copied = hashlib.sha256()
+        with os.fdopen(os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL | binary, 0o400), "wb") as target:
+            while chunk := os.read(source, 1 << 20):
+                copied.update(chunk)
+                target.write(chunk)
+    finally:
+        os.close(source)
+    if copied.hexdigest() != digest:
+        raise _FileChanged
+    return str(copy)
+
+
+def _stage_arguments(arguments: dict, approved: list[tuple], made: list[Path]) -> dict:
+    """*arguments* with every file replaced by a copy of what was approved; *made* collects the folders."""
+    digests = {real: digest for real, _size, _mtime, digest in approved}
+    copies: dict[str, str] = {}  # one copy per file, so a file named twice is still sent once
+
+    def staged(path):
+        if not path:
+            return path
+        real = os.path.realpath(os.path.expanduser(str(path)))
+        if real not in copies:
+            copies[real] = _stage_file(real, digests.get(real), made)
+        return copies[real]
+
+    def staged_spec(spec):  # contentType[:filename[:previewFile]]
+        parts = str(spec).split(":", 2)
+        return ":".join([*parts[:2], staged(parts[2])]) if len(parts) == 3 else spec
+
+    result = dict(arguments)
+    for key, convert in [*((k, staged) for k in _FILE_LABELS), ("quote_attachments", staged_spec)]:
+        if value := result.get(key):
+            result[key] = [convert(item) for item in value] if isinstance(value, list) else convert(value)
+    return result
+
+
+def _remove_staged(folder: Path) -> None:
+    with contextlib.suppress(OSError):
+        if folder.is_symlink() or not folder.is_dir():
+            folder.unlink()
+            return
+        for copy in folder.iterdir():
+            if not copy.is_symlink():
+                copy.chmod(0o600)  # Windows does not delete a read-only file
+            copy.unlink()
+        folder.rmdir()
+
+
+def _sweep_staging() -> None:
+    """Delete copies left behind by a process that was killed."""
+    with contextlib.suppress(OSError):
+        for entry in _config.STAGING_DIR.iterdir():
+            if time.time() - entry.lstat().st_mtime > _STAGE_MAX_AGE:
+                _remove_staged(entry)
+
+
+def _bound_quote(name: str, arguments: dict) -> dict:
+    """The quoted text the client would look up while sending, looked up now instead: what is shown
+    is what is sent. Empty text stays empty, so nothing that turns up later is quoted."""
+    declared = next(t for t in TOOLS if t.name == name).input_schema.get("properties", {})
+    author, timestamp = arguments.get("quote_author"), arguments.get("quote_timestamp")
+    if "quote_message" not in declared or not (author and timestamp) or arguments.get("quote_message") is not None:
+        return arguments
+    return {**arguments, "quote_message": _stored_body(author, timestamp) or ""}
+
+
 def _resets_session(name: str, arguments: dict) -> bool:
     """send_message with end_session and an empty message: the one form that sends no text."""
     return name == "send_message" and arguments.get("end_session") is True and arguments.get("message") == ""
+
+
+# The gated tools that carry no text of their own: what each does, shown in its preview.
+_ACTIONS = {
+    "react_to_message": "Sends a reaction that others in this conversation see.",
+    "send_read_receipt": "Tells the sender that you have read these messages.",
+    "vote_poll": "Casts your vote, visible to others in the conversation.",
+    "set_expiration_timer": "Changes the disappearing-message timer for everyone here (0 turns it off).",
+    "terminate_poll": "Ends the poll for everyone.",
+    "pin_message": "Pins the message for everyone here.",
+    "unpin_message": "Unpins the message for everyone here.",
+    "delete_message": "Deletes your message for the recipient too.",
+    "delete_group_message": "Deletes your message for the whole group.",
+    "admin_delete_message": "Deletes another member's message for the whole group.",
+    "update_contact": "Changes your own entry for this contact, including the name shown here later.",
+    "leave_group": "Takes you out of the group; members see that you left.",
+    "terminate_group": "Ends the group for every member.",
+}
+# Account settings others notice: what the preview gives as the destination
+_SETTINGS = {
+    "update_account": "your account (others can see your username and how you can be found)",
+    "update_configuration": "your settings (others notice whether you send receipts and typing indicators)",
+}
+# The target is always one of the user's own messages: signal-cli takes no author for these
+_OWN_TARGET = {"delete_message", "delete_group_message", "terminate_poll"}
+_MAX_TARGETS = 10
+_MAX_EXPIRATION_SECONDS = 2_419_200  # four weeks, the longest timer Signal offers
+
+
+def _stored_body(author: str, timestamp: int) -> str | None:
+    try:
+        return _store.get_message_body(timestamp, author)
+    except Exception:  # e.g. a number too large for the database: no such message
+        return None
+
+
+def _stored_poll(conversation: str, author: str, timestamp: int) -> dict | None:
+    """The stored poll *author* started at *timestamp* in *conversation*, or None."""
+    try:
+        since = datetime.fromtimestamp(timestamp / 1000)
+        for message in _store.get_messages_for_export(recipient=conversation, since=since):  # oldest first
+            at = round(message.timestamp.timestamp() * 1000)
+            if at > timestamp:
+                break
+            if at == timestamp and message.sender == author and "poll_create" in message.extras:
+                return message.extras["poll_create"]
+    except Exception:
+        return None
+    return None
+
+
+def _target_line(author: str, timestamp: int, conversation: str | None = None) -> str:
+    """Which message a call acts on, from the local store: author, time and how it starts."""
+    try:
+        when = datetime.fromtimestamp(timestamp / 1000).strftime("%Y-%m-%d %H:%M:%S")
+    except (OverflowError, ValueError, OSError):
+        when = "no real date"
+    body = _stored_body(author, timestamp)
+    if body is None:
+        shown = "not in the local store"
+    elif body.strip():
+        shown = _quoted(body)
+    elif conversation and (poll := _stored_poll(conversation, author, timestamp)):
+        shown = f"poll {_quoted(str(poll.get('question', '')))}"
+    else:
+        shown = "(no text)"
+    return f"Target message: from {_named(author)}, {when}: {shown}"
+
+
+def _target_lines(name: str, arguments: dict) -> list[str]:
+    if name == "send_read_receipt":
+        sender, stamps = arguments.get("sender"), arguments.get("timestamps") or []
+        lines = [_target_line(sender, stamp) for stamp in stamps[:_MAX_TARGETS]]
+        if len(stamps) > _MAX_TARGETS:
+            unknown = sum(_stored_body(sender, stamp) is None for stamp in stamps)
+            lines.append(f"... and {len(stamps) - _MAX_TARGETS} more; {unknown} of {len(stamps)} "
+                         "are not in the local store.")
+        return lines
+    if "target_timestamp" not in arguments:
+        return []
+    author = get_client().account if name in _OWN_TARGET else arguments.get("target_author")
+    conversation = arguments.get("group_id") or arguments.get("recipient")
+    return [_target_line(author, arguments["target_timestamp"], conversation)]
+
+
+def _vote_lines(arguments: dict) -> list[str]:
+    """The text of each chosen option, numbered from 1 as in the poll's own approval."""
+    conversation = arguments.get("group_id") or arguments.get("recipient")
+    poll = conversation and _stored_poll(
+        conversation, arguments.get("target_author"), arguments.get("target_timestamp"))
+    options = (poll or {}).get("options") or []
+    if not options:
+        return ["The poll is not in the local store, so the chosen options cannot be shown; "
+                "the numbers in votes count from 0."]
+    return [f"Voting for poll option {i + 1}: {_quoted(str(options[i]), 100)}"
+            if 0 <= i < len(options) else f"Voting for option number {i + 1}, which this poll does not have"
+            for i in arguments.get("votes") or []]
+
+
+def _impossible(name: str, arguments: dict) -> str | None:
+    """A number no real call can mean. Refused whether or not anyone is asked."""
+    if "expiration_seconds" in arguments:
+        seconds = _whole(arguments["expiration_seconds"])
+        if seconds is None or not 0 <= seconds <= _MAX_EXPIRATION_SECONDS:
+            return f"expiration_seconds must be a whole number from 0 to {_MAX_EXPIRATION_SECONDS}"
+    if "target_timestamp" in arguments and (_whole(arguments["target_timestamp"]) or 0) <= 0:
+        return "target_timestamp must be a positive whole number"
+    if name == "vote_poll":
+        votes = arguments["votes"]
+        if len(set(votes)) != len(votes):
+            return "votes must not name the same option twice"
+        conversation = arguments.get("group_id") or arguments.get("recipient")
+        poll = conversation and _stored_poll(
+            conversation, arguments["target_author"], arguments["target_timestamp"])
+        count = len(poll.get("options") or []) if poll else 0
+        if count and max(votes) >= count:
+            return f"this poll has {count} options, numbered from 0"
+    return None
+
+
+def _admin_lines(name: str, arguments: dict) -> list[str]:
+    """What an account-control call really does, then every argument it was given."""
+    effect = {
+        "add_device": "This links a new device that will read your messages and can send as you.",
+        "remove_device": "This unlinks a device from your Signal account.",
+        "start_change_number": "This starts to move your Signal account to another phone number; "
+                               "a verification code is sent to it.",
+        "finish_change_number": "This moves your Signal account to another phone number.",
+        "set_pin": "This sets your registration lock PIN, needed to register your number again. "
+                   "If you do not know it, you can be locked out.",
+        "remove_pin": "This removes the registration lock: your number can be registered again without a PIN.",
+        "trust_identity": "A safety number changed. Trusting it lets messages be sent to whoever now "
+                          "holds that key, which can be an impostor.",
+    }[name]
+    lines = [effect]
+    if name == "trust_identity" and not arguments.get("safety_number"):
+        lines.append("No safety number was given: every key currently known for this contact is trusted "
+                     "without verification.")
+    rendered = {
+        key: [f"{key}: {_named(value)}"] if key == "number" and value else _argument_lines(key, value)
+        for key, value in arguments.items()
+    }
+    for key in sorted(rendered, key=lambda k: _preview_rank(k, rendered[k])):
+        lines += rendered[key]
+    return lines
 
 
 def _send_summary(
@@ -2218,6 +2532,8 @@ def _send_summary(
 
     None means the call cannot be shown honestly (no destination, or nothing to send)."""
     lines = [f"Tool: {name}"]
+    if name in _ADMIN_TOOLS and name != "set_webhook":
+        return lines + _admin_lines(name, arguments)
     if name == "upload_sticker_pack":
         if not arguments.get("path"):
             return None
@@ -2242,6 +2558,10 @@ def _send_summary(
         if all(value is None for value in arguments.values()):
             return None
         lines.append("To: your profile (shown to your contacts and groups)")
+    elif name in _SETTINGS:
+        if all(value is None for value in arguments.values()):
+            return None
+        lines.append(f"To: {_SETTINGS[name]}")
     elif name == "set_webhook":
         dest_keys = ("url",)
         url = arguments.get("url")
@@ -2263,6 +2583,13 @@ def _send_summary(
         if name == "update_group":
             if all(value is None for key, value in arguments.items() if key != "group_id"):
                 return None
+        elif name in _ACTIONS:
+            if name == "update_contact" and all(v is None for k, v in arguments.items() if k != "number"):
+                return None
+            lines.append(_ACTIONS[name])
+            lines += _target_lines(name, arguments)
+            if name == "vote_poll":
+                lines += _vote_lines(arguments)
         elif not (any(arguments.get(k) for k in _CONTENT_KEYS) or _resets_session(name, arguments)):
             return None
     if _resets_session(name, arguments):
@@ -2272,21 +2599,14 @@ def _send_summary(
             f"Not sent now: approving schedules it for {_indented(arguments.get('send_at'))} (local time). "
             "It can then be sent automatically, without asking again."
         )
+    # a settings tool has no destination: its username is the value being set
+    addressing = () if name in _SETTINGS else _DEST_KEYS
     lines += [f"{key}: {_named(arguments[key])} (ignored by this tool, not a destination)"
-              for key in _DEST_KEYS if key not in dest_keys and arguments.get(key)]
+              for key in addressing if key not in dest_keys and arguments.get(key)]
     rendered = {key: _argument_lines(key, value) for key, value in arguments.items()
-                if key not in dest_keys and key not in _DEST_KEYS}
+                if key not in dest_keys and key not in addressing}
     for key in sorted(rendered, key=lambda k: _preview_rank(k, rendered[k])):
         lines += rendered[key]
-    author, timestamp = arguments.get("quote_author"), arguments.get("quote_timestamp")
-    if author and timestamp and arguments.get("quote_message") is None:
-        # the client fills in the quoted text from the store, so it is part of what gets sent
-        try:
-            quoted = _store.get_message_body(timestamp, author)
-        except Exception:
-            quoted = None
-        if quoted:
-            lines.append(f"Quoting (text from the local store): {_indented(quoted)}")
     return lines
 
 
@@ -2438,6 +2758,15 @@ def _precheck(name: str, arguments: dict) -> None:
         if a.get("group_id") == "":
             raise SignalError("group_id is empty; leave it out to post to My Story")
         _attachment_files([a.get("path")])
+    elif name in ("react_to_message", "vote_poll", "set_expiration_timer", "terminate_poll",
+                  "pin_message", "unpin_message"):
+        _one_conversation(a.get("recipient"), a.get("group_id"))
+        if name == "terminate_poll" and a.get("target_author") != get_client().account:
+            raise SignalError("Only your own polls can be ended: target_author must be your own number; "
+                              "nothing was sent or changed.")
+    elif name == "terminate_group":
+        if a.get("confirm") is not True:
+            raise SignalError("confirm must be true to terminate the group for all members")
     elif name == "edit_message":
         _one_conversation(a.get("recipient"), a.get("group_id"))
         check_edit_text(a.get("message"))
@@ -2450,6 +2779,8 @@ def _precheck(name: str, arguments: dict) -> None:
         group_update_params(a["group_id"], **_group_kwargs(a))
     elif name == "update_profile":
         profile_params(**_profile_kwargs(a))
+    elif name == "set_webhook" and a.get("url"):
+        check_webhook_url(a["url"])
 
 
 def _approved(answer) -> bool:
@@ -2480,38 +2811,44 @@ def _confirm_by_retry(
         del _pending_approvals[nonce]  # single use, whatever the answer was
         if not _approved(answer):
             return _NOT_APPROVED
-        if pending[2] != files:
-            return _FILES_CHANGED
-        if hmac.compare_digest(tag.encode(), sign(nonce).encode()):
-            return None
+        if _mac_dialog.elapsed(pending[3]) <= _APPROVAL_SECONDS:  # else ask again below
+            if pending[2] != files:
+                return _FILES_CHANGED
+            if hmac.compare_digest(tag.encode(), sign(nonce).encode()):
+                return None
     nonce = secrets.token_hex(16)
     tag = sign(nonce)
     while len(_pending_approvals) >= _MAX_PENDING_APPROVALS:
         del _pending_approvals[next(iter(_pending_approvals))]  # oldest first
-    _pending_approvals[nonce] = (tag, call, files)
+    _pending_approvals[nonce] = (tag, call, files, _mac_dialog.clock())
     request = ElicitRequest(params=ElicitRequestFormParams(message=question, requested_schema=_APPROVAL_SCHEMA))
     return InputRequiredResult(input_requests={"approve": request}, request_state=f"{nonce}.{tag}")
 
 
 async def _confirm_send(
     ctx: ServerRequestContext | None, name: str, arguments: dict, due: list[dict] | None = None,
-    params: CallToolRequestParams | None = None,
+    params: CallToolRequestParams | None = None, approved: list | None = None,
 ) -> str | InputRequiredResult | None:
     """None when the human approved, an InputRequiredResult when the client has to ask and retry,
-    otherwise the reason the call must not happen."""
+    otherwise the reason the call must not happen. *approved* receives the state of the files the
+    question is about."""
     caps = ClientCapabilities(elicitation=ElicitationCapability(form=FormElicitationCapability()))
     session = getattr(ctx, "session", None)
     elicits = session is not None and session.check_client_capability(caps)
     # the dialog is only for a client that cannot ask, never a second chance after one that did
     if not elicits and (session is None or not _mac_dialog.available()):
+        why = ("This account-control tool always needs your approval" if name in _ADMIN_TOOLS
+               else "SIGNAL_MCP_CONFIRM_SENDS is on")
         return (
-            "SIGNAL_MCP_CONFIRM_SENDS is on, but this MCP client cannot ask you for approval "
+            f"{why}, but this MCP client cannot ask you for approval "
             "(no elicitation support), so nothing was sent or changed."
         )
     started = _mac_dialog.clock()
     try:
         # taken before the preview, compared after the answer
         pack, files = await asyncio.to_thread(_call_files, name, arguments)
+        if approved is not None:
+            approved.extend(files)
         lines = _send_summary(name, arguments, due, pack)
         if lines is None:
             return "This call cannot be summarised for approval, so nothing was sent or changed."
@@ -2554,8 +2891,9 @@ async def call_tool(
     if _READONLY and name not in _READ_ONLY_TOOLS:
         return _err("This server is running in read-only mode (SIGNAL_MCP_READONLY).")
 
-    if _NO_ADMIN_TOOLS and name in _ADMIN_TOOLS:
-        return _err("This tool is disabled on this server (SIGNAL_MCP_NO_ADMIN_TOOLS).")
+    if name in _ADMIN_TOOLS and (reason := _admin_off()):
+        return _err(f"This tool is disabled on this server: {reason}. To do it yourself in a terminal: "
+                    f"{_ADMIN_BY_HAND[name]}.")
 
     if problem := _bad_arguments(name, arguments):
         return _err(problem)
@@ -2630,6 +2968,9 @@ async def call_tool(
         if not (isinstance(emoji, str) and _SINGLE_EMOJI.fullmatch(emoji)):
             return _err("emoji must be a single emoji, without any text; nothing was sent.")
 
+    if problem := _impossible(name, arguments):
+        return _err(f"{problem}; nothing was sent or changed.")
+
     if name == "schedule_message":
         if not arguments.get("recipient") and not arguments.get("group_id"):
             return _err("Either 'recipient' or 'group_id' is required")
@@ -2643,7 +2984,8 @@ async def call_tool(
 
     # Ask the human, if configured, only about calls that are otherwise valid.
     approved_ids: list[int] | None = None
-    if _CONFIRM_SENDS and name in _CONFIRM_TOOLS:
+    approved_files: list[tuple] = []
+    if name in _ADMIN_TOOLS or (_CONFIRM_SENDS and name in _CONFIRM_TOOLS):
         due = None
         if name == "run_scheduled_messages":
             due = _store.get_pending_scheduled()
@@ -2655,15 +2997,31 @@ async def call_tool(
             return _err(str(e))
         except Exception as e:  # a wrongly typed argument: fail closed, as an error the caller can read
             return _err(f"Invalid arguments ({type(e).__name__}: {e}); nothing was sent or changed.")
-        verdict = await _confirm_send(ctx, name, arguments, due, params)
+        arguments = _bound_quote(name, arguments)
+        verdict = await _confirm_send(ctx, name, arguments, due, params, approved=approved_files)
         if isinstance(verdict, InputRequiredResult):
             return verdict
         if verdict:
+            if name in _ADMIN_TOOLS and not verdict.startswith("You did not approve"):
+                verdict += f" To do it yourself in a terminal: {_ADMIN_BY_HAND[name]}."
             return _err(verdict)
         if due is not None:
             approved_ids = [job["id"] for job in due]
 
+    staged: list[Path] = []
+    # a zip is one file and is copied like any other
+    manifest_pack = name == "upload_sticker_pack" and not os.path.realpath(
+        os.path.expanduser(str(arguments["path"]))).endswith(".zip")
     try:
+        # at once: from here on the client reads the copies, whatever happens to the originals
+        if approved_files and not manifest_pack:
+            try:
+                arguments = await asyncio.to_thread(_stage_arguments, arguments, approved_files, staged)
+            except _FileChanged:
+                return _err(_FILES_CHANGED)
+            except (OSError, ValueError) as e:
+                return _err(f"{e}; nothing was sent or changed.")
+
         if name not in _DAEMON_FREE:
             await client.ensure_daemon()
 
@@ -2720,6 +3078,11 @@ async def call_tool(
             return _ok(await asyncio.to_thread(client.list_attachments))
 
         elif name == "get_attachment":
+            # the client would fetch a missing file from signal-cli and write it
+            if _READONLY and not any(f["filename"] == arguments["filename"]
+                                     for f in await asyncio.to_thread(client.list_attachments)):
+                return _err("This file is not downloaded yet, and the server is in read-only mode "
+                            "(SIGNAL_MCP_READONLY), so it is not fetched.")
             return _ok(await client.get_attachment(arguments["filename"]))
 
         elif name == "send_story":
@@ -2792,13 +3155,14 @@ async def call_tool(
             messages, total = await asyncio.gather(
                 client.get_conversation(
                     arguments["recipient"], limit=limit, offset=offset, since=since,
+                    mark_read=not _READONLY,
                 ),
                 asyncio.to_thread(
                     _store.count_conversation, arguments["recipient"], since=since,
                     own_number=client.account,
                 ),
             )
-            # client.get_conversation already marks incoming messages as read
+            # client.get_conversation already marks incoming messages as read (not in read-only mode)
             return _ok({
                 "messages": _messages(client, messages),
                 "total": total,
@@ -2949,7 +3313,7 @@ async def call_tool(
             messages = messages[-limit:] if limit else []
             # Mark as read — Claude has now seen these messages
             unread_ids = [m.id for m in messages]
-            if unread_ids:
+            if unread_ids and not _READONLY:
                 await asyncio.to_thread(_store.mark_as_read, unread_ids)
             result: dict = {
                 "messages": _messages(client, messages),
@@ -3109,6 +3473,10 @@ async def call_tool(
             return _ok({"base64": data})
 
         elif name == "upload_sticker_pack":
+            # the daemon is up by now, so this is as late as the folder can be compared
+            if approved_files and manifest_pack:
+                if (await asyncio.to_thread(_call_files, name, arguments))[1] != approved_files:
+                    return _err(_FILES_CHANGED)
             url = await client.upload_sticker_pack(arguments["path"])
             return _ok({"url": url})
 
@@ -3253,10 +3621,17 @@ async def call_tool(
         elif name == "set_webhook":
             from .config import set_webhook_url
             url = arguments.get("url") or None
+            if url is None:
+                set_webhook_url(None)
+                return _ok({"status": "webhook cleared"})
+            try:
+                local = check_webhook_url(url)
+            except ValueError as e:
+                return _err(f"{e} Nothing was changed.")
             set_webhook_url(url)
-            if url:
-                return _ok({"status": "webhook set", "url": url})
-            return _ok({"status": "webhook cleared"})
+            note = ("This host is not on this computer: the watch service needs it in "
+                    "SIGNAL_MCP_WEBHOOK_HOSTS too, or it will not post.")
+            return _ok({"status": "webhook set", "url": url, **({} if local else {"note": note})})
 
         elif name == "get_webhook":
             from .config import get_webhook_url
@@ -3305,10 +3680,19 @@ async def call_tool(
         else:
             return _err(f"Unknown tool: {name}")
 
+    except _Unshowable as e:
+        return _err(f"{e} Nothing was sent or changed.")
     except SignalError as e:
-        return _err(str(e))
+        message = str(e)
+        if "trust_identity" in message and (reason := _admin_off()):
+            message += (f" (trust_identity is disabled on this server: {reason}. To do it yourself in a "
+                        f"terminal: {_ADMIN_BY_HAND['trust_identity']}.)")
+        return _err(message)
     except Exception as e:
         return _err(f"Unexpected error: {e}")
+    finally:
+        for folder in staged:
+            _remove_staged(folder)
 
 
 def _watch_pids() -> list[int] | None:
@@ -3346,7 +3730,8 @@ async def _status(client: SignalClient) -> dict:
         },
         "newest_stored_at": _store.get_stats()["newest"],
         "pending_scheduled": sum(job["status"] == "pending" for job in _store.list_scheduled_messages()),
-        "flags": {"readonly": _READONLY, "confirm_sends": _CONFIRM_SENDS, "no_admin_tools": _NO_ADMIN_TOOLS},
+        "flags": {"readonly": _READONLY, "confirm_sends": _CONFIRM_SENDS, "no_admin_tools": _NO_ADMIN_TOOLS,
+                  "admin_tools": _admin_off() is None},
     }
 
 
@@ -3391,13 +3776,16 @@ async def _prewarm_caches(client) -> None:
     try:
         await client._ensure_caches()
     except Exception as exc:
-        import sys
         reason = f"{type(exc).__name__}: {exc}"
         print(f"[signal-mcp] WARNING: could not pre-load names: {reason}", file=sys.stderr)
 
 
 async def serve() -> None:  # pragma: no cover
+    if _FLAG_ERRORS:
+        print(f"[signal-mcp] ERROR: not starting. {' '.join(_FLAG_ERRORS)}", file=sys.stderr)
+        raise SystemExit(2)
     _store.init_db()
+    _sweep_staging()
     try:
         check_signal_cli_version()
         client = get_client()
@@ -3408,7 +3796,6 @@ async def serve() -> None:  # pragma: no cover
         client._background_tasks.append(_t)
         # Watchdog is already started by prewarm() via _start_watchdog() (idempotent)
     except RuntimeError as exc:
-        import sys
         print(f"[signal-mcp] WARNING: {exc}", file=sys.stderr)
     async with stdio_server() as (read_stream, write_stream):
         await app.run(read_stream, write_stream, app.create_initialization_options())

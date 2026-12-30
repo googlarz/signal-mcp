@@ -505,7 +505,9 @@ async def test_zip_preview_shows_the_file_and_that_it_becomes_public(fake, dialo
     shown = _shown(dialog)
     assert os.path.realpath(path) in shown and f"{path.stat().st_size} bytes" in shown
     assert "publicly accessible" in shown
-    fake.upload_sticker_pack.assert_awaited_once_with(str(path))
+    fake.upload_sticker_pack.assert_awaited_once()
+    [sent] = fake.upload_sticker_pack.await_args.args  # the private copy of the approved zip
+    assert sent.startswith(str(server._config.STAGING_DIR)) and os.path.basename(sent) == path.name
 
 
 async def test_manifest_preview_lists_the_folder(fake, dialog, tmp_path):
