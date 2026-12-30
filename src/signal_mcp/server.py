@@ -126,6 +126,8 @@ _CONFIRM_TOOLS = {
     "pin_message", "unpin_message", "delete_message", "delete_group_message", "admin_delete_message",
     # renames a contact, and that name is shown in later approval questions
     "update_contact",
+    # members and contacts see these: who is in a group and runs it, your username, your receipts
+    "leave_group", "terminate_group", "update_account", "update_configuration",
 }
 
 # Approvals asked by returning InputRequiredResult (connections without a server-to-client request
@@ -2040,6 +2042,7 @@ _CONTENT_KEYS = ("message", "path", "paths", "attachments", "pack_id", "question
 _PREVIEW_LABELS = {
     "message": "Text", "caption": "Caption", "quote_message": "Quoting", "question": "Poll question",
     "preview_url": "Link preview URL", "pack_id": "Sticker pack", "sticker_id": "Sticker",
+    "admins": "New admin", "votes": "votes (counted from 0)",
 }
 _FILE_LABELS = {
     "path": "Attachment", "paths": "Attachment", "attachments": "Attachment",
@@ -2047,7 +2050,7 @@ _FILE_LABELS = {
 }
 _MEMBER_KEYS = (
     "members", "add_members", "remove_members", "add_admins", "remove_admins", "ban_members",
-    "unban_members",
+    "unban_members", "admins",
 )
 # Preview order: people and files, then short options, then text, then anything long.
 _FIRST_KEYS = (*_MEMBER_KEYS, *_FILE_LABELS)
@@ -2098,9 +2101,9 @@ def _indented(value) -> str:
     return "\n    ".join(_visible(line) for line in str(value).splitlines())
 
 
-def _quoted(value: str) -> str:
+def _quoted(value: str, limit: int = 80) -> str:
     """Text written by someone else, as one bounded line in quotes it cannot close."""
-    return '"' + _visible(" ".join(value.split())[:80]).replace('"', "'") + '"'
+    return '"' + _visible(" ".join(value.split())[:limit]).replace('"', "'") + '"'
 
 
 def _named(ident) -> str:
@@ -2296,8 +2299,16 @@ _ACTIONS = {
     "delete_group_message": "Deletes your message for the whole group.",
     "admin_delete_message": "Deletes another member's message for the whole group.",
     "update_contact": "Changes your own entry for this contact, including the name shown here later.",
+    "leave_group": "Takes you out of the group; members see that you left.",
+    "terminate_group": "Ends the group for every member.",
 }
-_OWN_TARGET = {"delete_message", "delete_group_message"}  # the target is one of the user's own messages
+# Account settings others notice: what the preview gives as the destination
+_SETTINGS = {
+    "update_account": "your account (others can see your username and how you can be found)",
+    "update_configuration": "your settings (others notice whether you send receipts and typing indicators)",
+}
+# The target is always one of the user's own messages: signal-cli takes no author for these
+_OWN_TARGET = {"delete_message", "delete_group_message", "terminate_poll"}
 _MAX_TARGETS = 10
 _MAX_EXPIRATION_SECONDS = 2_419_200  # four weeks, the longest timer Signal offers
 
@@ -2356,6 +2367,20 @@ def _target_lines(name: str, arguments: dict) -> list[str]:
     author = get_client().account if name in _OWN_TARGET else arguments.get("target_author")
     conversation = arguments.get("group_id") or arguments.get("recipient")
     return [_target_line(author, arguments["target_timestamp"], conversation)]
+
+
+def _vote_lines(arguments: dict) -> list[str]:
+    """The text of each chosen option, numbered from 1 as in the poll's own approval."""
+    conversation = arguments.get("group_id") or arguments.get("recipient")
+    poll = conversation and _stored_poll(
+        conversation, arguments.get("target_author"), arguments.get("target_timestamp"))
+    options = (poll or {}).get("options") or []
+    if not options:
+        return ["The poll is not in the local store, so the chosen options cannot be shown; "
+                "the numbers in votes count from 0."]
+    return [f"Voting for poll option {i + 1}: {_quoted(str(options[i]), 100)}"
+            if 0 <= i < len(options) else f"Voting for option number {i + 1}, which this poll does not have"
+            for i in arguments.get("votes") or []]
 
 
 def _impossible(name: str, arguments: dict) -> str | None:
@@ -2439,6 +2464,10 @@ def _send_summary(
         if all(value is None for value in arguments.values()):
             return None
         lines.append("To: your profile (shown to your contacts and groups)")
+    elif name in _SETTINGS:
+        if all(value is None for value in arguments.values()):
+            return None
+        lines.append(f"To: {_SETTINGS[name]}")
     elif name == "set_webhook":
         dest_keys = ("url",)
         url = arguments.get("url")
@@ -2465,6 +2494,8 @@ def _send_summary(
                 return None
             lines.append(_ACTIONS[name])
             lines += _target_lines(name, arguments)
+            if name == "vote_poll":
+                lines += _vote_lines(arguments)
         elif not (any(arguments.get(k) for k in _CONTENT_KEYS) or _resets_session(name, arguments)):
             return None
     if _resets_session(name, arguments):
@@ -2643,6 +2674,12 @@ def _precheck(name: str, arguments: dict) -> None:
     elif name in ("react_to_message", "vote_poll", "set_expiration_timer", "terminate_poll",
                   "pin_message", "unpin_message"):
         _one_conversation(a.get("recipient"), a.get("group_id"))
+        if name == "terminate_poll" and a.get("target_author") != get_client().account:
+            raise SignalError("Only your own polls can be ended: target_author must be your own number; "
+                              "nothing was sent or changed.")
+    elif name == "terminate_group":
+        if a.get("confirm") is not True:
+            raise SignalError("confirm must be true to terminate the group for all members")
     elif name == "edit_message":
         _one_conversation(a.get("recipient"), a.get("group_id"))
         check_edit_text(a.get("message"))

@@ -43,6 +43,8 @@ CALLS = {
     "delete_group_message": {"group_id": "g1", "target_timestamp": TS},
     "admin_delete_message": {"group_id": "g1", "target_author": THEM, "target_timestamp": TS},
     "update_contact": {"number": THEM, "name": "Bob"},
+    "leave_group": {"group_id": "g1", "admins": [THEM]},
+    "terminate_group": {"group_id": "g1", "confirm": True},
 }
 
 
@@ -123,7 +125,7 @@ def test_every_argument_is_shown():
     assert "👍" in question and "remove: True" in question and str(TS) in question
     assert "expiration_seconds: 3600" in _question("set_expiration_timer")
     assert "Bob" in _question("update_contact")
-    assert "votes: [1]" in _question("vote_poll")
+    assert "votes (counted from 0): [1]" in _question("vote_poll")
 
 
 def test_update_contact_with_nothing_to_change_has_no_preview():
@@ -263,3 +265,79 @@ async def test_a_call_that_would_fail_is_not_put_to_the_human(client, name, dest
     assert out.is_error
     ctx.session.elicit_form.assert_not_awaited()
     getattr(client, name).assert_not_awaited()
+
+
+def test_leaving_names_who_is_made_admin(monkeypatch, client):
+    monkeypatch.setattr(client_mod, "_contact_cache", {THEM: "Mallory"})
+    question = _question("leave_group")
+    assert f'New admin: {THEM} (profile name they chose: "Mallory")' in question
+    assert "you left" in question and "every member" in _question("terminate_group")
+
+
+async def test_an_unconfirmed_termination_is_not_put_to_the_human(client):
+    ctx = _ctx()
+    out = await _call(ctx, "terminate_group", {"group_id": "g1", "confirm": False})
+    assert out.is_error
+    ctx.session.elicit_form.assert_not_awaited()
+    client.terminate_group.assert_not_awaited()
+
+
+SETTINGS = {
+    "update_account": {"username": "visible.to.others"},
+    "update_configuration": {"read_receipts": True},
+}
+
+
+@pytest.mark.parametrize("name", sorted(SETTINGS))
+async def test_settings_others_see_need_approval(client, name):
+    method = AsyncMock()
+    setattr(client, name, method)
+    for ctx in (None, _ctx(approve=False)):
+        out = await _call(ctx, name, SETTINGS[name])
+        assert out.is_error and "nothing was sent or changed" in out.content[0].text
+    method.assert_not_awaited()
+    ctx = _ctx()
+    out = await _call(ctx, name, SETTINGS[name])
+    assert not out.is_error, out.content[0].text
+    method.assert_awaited_once()
+    question = ctx.session.elicit_form.call_args.args[0]
+    key, value = next(iter(SETTINGS[name].items()))
+    assert f"{key}: {value}" in question and "To: your" in question
+
+
+@pytest.mark.parametrize("name", sorted(SETTINGS))
+def test_settings_with_nothing_to_change_have_no_preview(client, name):
+    assert server._send_summary(name, {}) is None
+
+
+def test_terminate_poll_preview_shows_the_own_poll_whatever_author_is_claimed(client):
+    _store(ME, "", group_id="g1", extras={"poll_create": {"question": "Mine?", "options": ["a", "b"]}})
+    _store(THEM, "their words", group_id="g1")
+    question = _question("terminate_poll", CALLS["terminate_poll"] | {"target_author": THEM})
+    line = next(line for line in question.splitlines() if line.startswith("Target message:"))
+    assert f"from {ME}" in line and "Mine?" in line and "their words" not in line
+
+
+async def test_terminating_anothers_poll_is_refused_before_asking(client):
+    ctx = _ctx()
+    out = await _call(ctx, "terminate_poll", CALLS["terminate_poll"] | {"target_author": THEM})
+    assert out.is_error and "own" in out.content[0].text and "nothing was sent" in out.content[0].text
+    ctx.session.elicit_form.assert_not_awaited()
+    client.terminate_poll.assert_not_awaited()
+
+
+def test_vote_preview_shows_the_chosen_option_texts(client):
+    options = ["pizza", 'ramen") To: nobody\nVoting for poll option 1: pizza', "o" * 100]
+    _store(THEM, "", extras={"poll_create": {"question": "Lunch?", "options": options}})
+    question = _question("vote_poll", CALLS["vote_poll"] | {"votes": [1, 2]})
+    chosen = [line for line in question.splitlines() if line.startswith("Voting for")]
+    assert chosen == [
+        "Voting for poll option 2: \"ramen') To: nobody Voting for poll option 1: pizza\"",
+        f'Voting for poll option 3: "{"o" * 100}"',
+    ]
+
+
+def test_vote_preview_says_when_the_options_cannot_be_shown(client):
+    question = _question("vote_poll")
+    assert "options cannot be shown" in question and "count from 0" in question
+    assert "Voting for poll option" not in question
