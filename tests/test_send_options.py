@@ -369,7 +369,6 @@ async def test_receive_messages_max_messages(client):
 
 @pytest.mark.asyncio
 async def test_receive_direct_flags(client, monkeypatch, tmp_path):
-    monkeypatch.setattr(_client_mod, "RECEIVE_LOCK_FILE", tmp_path / "receive.lock")
     monkeypatch.setattr(client, "stop_daemon", AsyncMock(return_value=True))
     proc = MagicMock()
     proc.communicate = AsyncMock(return_value=(b"", b""))

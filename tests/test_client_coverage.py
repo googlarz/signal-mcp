@@ -11,6 +11,7 @@ import pytest
 import respx
 
 import signal_mcp.client as client_mod
+import signal_mcp.config as config_mod
 import signal_mcp.store as _store_mod
 from signal_mcp.client import SignalCliNotFoundError, SignalClient, SignalError
 from signal_mcp.config import DAEMON_URL
@@ -45,9 +46,8 @@ def reset_caches(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def isolate_receive_lock(monkeypatch, tmp_path):
+def isolate_from_the_watcher(monkeypatch):
     """Keep the real background watcher from short-circuiting daemon tests."""
-    monkeypatch.setattr(client_mod, "RECEIVE_LOCK_FILE", tmp_path / "receive.lock")
     monkeypatch.setattr(client_mod, "is_service_installed", lambda: False)
 
 
@@ -1032,8 +1032,6 @@ async def test_receive_direct_kills_a_hung_receive_and_releases_the_lock(client,
     # moment; without a deadline the watch service hangs with it.
     monkeypatch.setattr(client, "stop_daemon", AsyncMock(return_value=True))
     monkeypatch.setattr(client_mod, "_RECEIVE_GRACE", 0.05)
-    lock = tmp_path / "receive.lock"
-    monkeypatch.setattr(client_mod, "RECEIVE_LOCK_FILE", lock)
 
     async def hang():
         await asyncio.Event().wait()
@@ -1048,20 +1046,18 @@ async def test_receive_direct_kills_a_hung_receive_and_releases_the_lock(client,
             await client.receive_direct(timeout=0)
 
     proc_mock.kill.assert_called_once()
-    assert not lock.exists()
+    assert not config_mod.account_lock_held()
 
 
 @pytest.mark.asyncio
 async def test_stale_receive_lock_does_not_block_daemon_start(client, monkeypatch, tmp_path):
-    """A receive.lock left by a killed process must not stop ensure_daemon from starting signal-cli."""
+    """A lock file left by a killed process must not stop ensure_daemon from starting signal-cli."""
     import subprocess
     import sys
 
     dead = subprocess.Popen([sys.executable, "-c", "pass"])
     dead.wait()
-    lock = tmp_path / "receive.lock"
-    lock.write_text(str(dead.pid))
-    monkeypatch.setattr(client_mod, "RECEIVE_LOCK_FILE", lock)
+    config_mod.ACCOUNT_LOCK_FILE.write_text(str(dead.pid))
     monkeypatch.setattr(client_mod, "is_service_installed", lambda: False)
     monkeypatch.setattr(client_mod, "_daemon_last_ok_at", 0.0)
     monkeypatch.setattr(client, "_daemon_alive", AsyncMock(return_value=False))
@@ -1118,7 +1114,7 @@ async def test_receive_direct_signal_cli_missing(client, monkeypatch):
          patch("signal_mcp.client.asyncio.sleep", fake_sleep):
         with pytest.raises(SignalCliNotFoundError, match="signal-cli not found on PATH"):
             await client.receive_direct(timeout=1)
-    assert not client_mod.RECEIVE_LOCK_FILE.exists()
+    assert not config_mod.account_lock_held()
 
 
 # ── _ensure_contact_cache: only SignalError is swallowed ────────────────────

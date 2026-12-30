@@ -292,19 +292,15 @@ def test_send_roots_env_override(monkeypatch, tmp_path):
 
 
 def test_lock_is_live(tmp_path):
+    """Held means an open OS lock; what the file says (a dead or a live pid) does not matter."""
     import os
-    import subprocess
-    import sys
 
-    from signal_mcp.config import lock_is_live
+    from signal_mcp.config import file_lock, lock_is_live
 
     lock = tmp_path / "x.lock"
     assert lock_is_live(lock) is False  # missing
+    assert not lock.exists()
+    with file_lock(lock):
+        assert lock_is_live(lock) is True
     lock.write_text(str(os.getpid()))
-    assert lock_is_live(lock) is True
-    lock.write_text("garbage")
-    assert lock_is_live(lock) is False
-    proc = subprocess.Popen([sys.executable, "-c", "pass"])
-    proc.wait()
-    lock.write_text(str(proc.pid))
-    assert lock_is_live(lock) is False  # killed process left its lock behind
+    assert lock_is_live(lock) is False  # nobody holds it

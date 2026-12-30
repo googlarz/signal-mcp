@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import contextlib
 import io
 import itertools
 import logging
@@ -24,14 +25,12 @@ from .config import (
     DAEMON_MESSAGES_LOG,
     DAEMON_PORT,
     DAEMON_URL,
-    RECEIVE_LOCK_FILE,
     SIGNAL_CLI_ATTACHMENTS_DIR,
     check_sticker_pack,
     clear_daemon_pid,
     detect_account,
     ensure_attachment_dir,
     is_service_installed,
-    lock_is_live,
     read_daemon_pid,
     save_daemon_pid,
     signal_cli_not_found_message,
@@ -757,6 +756,37 @@ async def _kill_process_tree(proc) -> None:
 
 
 _RECEIVE_GRACE: float = 30.0      # seconds `signal-cli receive` may overrun its own --timeout
+_LOCK_WAIT: float = 35.0          # how long a daemon start or stop waits for the account lock
+
+
+@contextlib.asynccontextmanager
+async def _account_lock(wait: float, until=None):
+    """config.account_lock without blocking the event loop. Yields True while holding it.
+
+    until: checked between tries; once true there is nothing left to do and this yields False.
+    """
+    deadline = _clock() + wait
+    while True:
+        lock = _config.account_lock(0)
+        try:
+            lock.__enter__()
+            break
+        except _config.LockBusy:
+            if _clock() >= deadline:
+                raise
+            await asyncio.sleep(_DAEMON_POLL)
+            if until is not None and await until():
+                yield False
+                return
+    try:
+        yield True
+    finally:
+        lock.__exit__(None, None, None)
+
+
+def _busy_message(what: str) -> str:
+    return (f"could not {what} the signal-cli daemon: another signal-mcp process has been starting, "
+            f"stopping or receiving for {_LOCK_WAIT:g} s. Try again.")
 
 
 class SignalClient:
@@ -808,7 +838,7 @@ class SignalClient:
         # A background watcher owns message ingestion and may deliberately use
         # another source (for example Signal Desktop) or an externally managed
         # signal-cli daemon.  Never start a competing daemon in that case.
-        if is_service_installed() or lock_is_live(RECEIVE_LOCK_FILE):
+        if is_service_installed():
             return
         # TTL fast path: skip HTTP ping if daemon was healthy recently
         if not force and time.monotonic() - _daemon_last_ok_at < _DAEMON_OK_TTL:
@@ -821,89 +851,98 @@ class SignalClient:
             if await self._daemon_alive():
                 return
 
-            global _last_failed_start
-            if _last_failed_start is not None:
-                # Keeps a watch loop from restarting a signal-cli that keeps failing non-stop.
-                await asyncio.sleep(max(0.0, _last_failed_start + _DAEMON_RETRY_PACE - _clock()))
-                if await self._daemon_alive():  # another process's daemon came up meanwhile
-                    _last_failed_start = None
-                    return
-            deadline = _clock() + _DAEMON_START_WINDOW
-
-            # Wait for a daemon another process recorded, re-reading the file after each wait:
-            # a newer start may replace it while we wait.
-            examined = None
-            while (pid := read_daemon_pid()) and pid != examined:
-                examined = pid
-                if await self._recorded_daemon_came_up(pid, deadline):
-                    _last_failed_start = None
-                    return
-            # Keep the record when we cannot tell what the pid is: it may still be the daemon.
-            if examined and await asyncio.to_thread(_is_signal_cli_daemon, examined) is not None:
-                ended = await asyncio.to_thread(_end_daemon, examined)
-                if read_daemon_pid() == examined:
-                    clear_daemon_pid()
-                if ended:
-                    await asyncio.sleep(0.5)
-
-            print(f"signal-mcp: starting signal-cli, which can take up to {_DAEMON_START_WINDOW:g} s",
-                  file=sys.stderr, flush=True)
-
-            # A window of its own: waiting for another daemon above may have used up the first one.
-            deadline = _clock() + _DAEMON_START_WINDOW
             try:
-                proc = subprocess.Popen(
-                    [
-                        "signal-cli", "-u", self.account,
-                        "daemon",
-                        "--http", f"localhost:{DAEMON_PORT}",
-                        "--no-receive-stdout",
-                    ],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.PIPE,
-                )
-            except FileNotFoundError:
-                raise SignalCliNotFoundError(signal_cli_not_found_message()) from None
-            except OSError as e:
-                _last_failed_start = _clock()
-                raise SignalError(f"could not start signal-cli daemon: {e}") from e
-            other = read_daemon_pid()  # recorded since we looked, by a process starting at the same time
-            save_daemon_pid(proc.pid)
-            errors = None
-            if isinstance(proc.stderr, io.IOBase):
-                errors = threading.Thread(target=_keep_errors, args=(proc.stderr,), daemon=True)
-                errors.start()
+                async with _account_lock(_LOCK_WAIT, until=self._daemon_alive) as held:
+                    if held:
+                        await self._start_daemon()
+            except _config.LockBusy:
+                raise SignalError(_busy_message("start")) from None
 
-            failed = None
-            while True:
-                await asyncio.sleep(_DAEMON_POLL)
-                if await self._daemon_alive():
-                    _last_failed_start = None
-                    return
-                if failed is None and proc.poll() is not None:
-                    if errors is not None:
-                        errors.join(timeout=1)
-                    failed = (f"signal-cli stopped while starting (exit code {proc.returncode}); "
-                              f"its output is in {_config.DAEMON_ERR_FILE}")
-                    if read_daemon_pid() == proc.pid:
-                        if other and await asyncio.to_thread(_is_signal_cli_daemon, other) is not False:
-                            save_daemon_pid(other)
-                        else:
-                            clear_daemon_pid()
-                    # It may have lost to a daemon another process started at the same time, whose pid
-                    # we may never have seen. So say it now, and raise only if none comes up.
-                    print(f"signal-mcp: {failed}. Waiting in case another process is starting it.",
-                          file=sys.stderr, flush=True)
-                if _clock() >= deadline:
-                    break
+    async def _start_daemon(self) -> None:
+        """The body of ensure_daemon; the caller holds both locks."""
+        global _last_failed_start
+        if _last_failed_start is not None:
+            # Keeps a watch loop from restarting a signal-cli that keeps failing non-stop.
+            await asyncio.sleep(max(0.0, _last_failed_start + _DAEMON_RETRY_PACE - _clock()))
+            if await self._daemon_alive():  # another process's daemon came up meanwhile
+                _last_failed_start = None
+                return
+        deadline = _clock() + _DAEMON_START_WINDOW
 
-            if failed:
-                _last_failed_start = _clock()
-                raise SignalError(failed)
-            raise SignalError(
-                f"signal-cli did not answer within {_DAEMON_START_WINDOW:g} seconds; the next call "
-                f"will end it and start another. Its output is in {_config.DAEMON_ERR_FILE}"
+        # Wait for a daemon another process recorded, re-reading the file after each wait:
+        # a newer start may replace it while we wait.
+        examined = None
+        while (pid := read_daemon_pid()) and pid != examined:
+            examined = pid
+            if await self._recorded_daemon_came_up(pid, deadline):
+                _last_failed_start = None
+                return
+        # Keep the record when we cannot tell what the pid is: it may still be the daemon.
+        if examined and await asyncio.to_thread(_is_signal_cli_daemon, examined) is not None:
+            ended = await asyncio.to_thread(_end_daemon, examined)
+            if read_daemon_pid() == examined:
+                clear_daemon_pid()
+            if ended:
+                await asyncio.sleep(0.5)
+
+        print(f"signal-mcp: starting signal-cli, which can take up to {_DAEMON_START_WINDOW:g} s",
+              file=sys.stderr, flush=True)
+
+        # A window of its own: waiting for another daemon above may have used up the first one.
+        deadline = _clock() + _DAEMON_START_WINDOW
+        try:
+            proc = subprocess.Popen(
+                [
+                    "signal-cli", "-u", self.account,
+                    "daemon",
+                    "--http", f"localhost:{DAEMON_PORT}",
+                    "--no-receive-stdout",
+                ],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
             )
+        except FileNotFoundError:
+            raise SignalCliNotFoundError(signal_cli_not_found_message()) from None
+        except OSError as e:
+            _last_failed_start = _clock()
+            raise SignalError(f"could not start signal-cli daemon: {e}") from e
+        other = read_daemon_pid()  # recorded since we looked, by a process starting at the same time
+        save_daemon_pid(proc.pid)
+        errors = None
+        if isinstance(proc.stderr, io.IOBase):
+            errors = threading.Thread(target=_keep_errors, args=(proc.stderr,), daemon=True)
+            errors.start()
+
+        failed = None
+        while True:
+            await asyncio.sleep(_DAEMON_POLL)
+            if await self._daemon_alive():
+                _last_failed_start = None
+                return
+            if failed is None and proc.poll() is not None:
+                if errors is not None:
+                    errors.join(timeout=1)
+                failed = (f"signal-cli stopped while starting (exit code {proc.returncode}); "
+                          f"its output is in {_config.DAEMON_ERR_FILE}")
+                if read_daemon_pid() == proc.pid:
+                    if other and await asyncio.to_thread(_is_signal_cli_daemon, other) is not False:
+                        save_daemon_pid(other)
+                    else:
+                        clear_daemon_pid()
+                # It may have lost to a daemon another process started at the same time, whose pid
+                # we may never have seen. So say it now, and raise only if none comes up.
+                print(f"signal-mcp: {failed}. Waiting in case another process is starting it.",
+                      file=sys.stderr, flush=True)
+            if _clock() >= deadline:
+                break
+
+        if failed:
+            _last_failed_start = _clock()
+            raise SignalError(failed)
+        raise SignalError(
+            f"signal-cli did not answer within {_DAEMON_START_WINDOW:g} seconds; the next call "
+            f"will end it and start another. Its output is in {_config.DAEMON_ERR_FILE}"
+        )
 
     async def _recorded_daemon_came_up(self, pid: int, deadline: float) -> bool:
         """Wait, until `deadline`, for a daemon another process has just started. False once it is
@@ -923,6 +962,13 @@ class SignalClient:
 
     async def stop_daemon(self) -> bool:
         """Stop the running daemon. Returns True if stopped."""
+        try:
+            async with _account_lock(_LOCK_WAIT):
+                return await self._stop_daemon_locked()
+        except _config.LockBusy:
+            raise SignalError(_busy_message("stop")) from None
+
+    async def _stop_daemon_locked(self) -> bool:
         pid = read_daemon_pid()
         if pid:
             # Keep the record when we cannot tell what the pid is: it may still be the daemon.
@@ -1536,9 +1582,8 @@ class SignalClient:
     ) -> list[Message]:
         """Receive messages by calling signal-cli directly (no daemon).
 
-        Stops any running daemon first to release the receive lock, then
-        invokes ``signal-cli receive`` as a subprocess.  A lockfile prevents
-        other processes from restarting the daemon during the receive window.
+        Stops any running daemon first, then invokes ``signal-cli receive`` as a
+        subprocess while holding the account lock.
         """
         import json as _json
 
@@ -1554,34 +1599,33 @@ class SignalClient:
             if on:
                 args.append(flag)
 
-        RECEIVE_LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
-        RECEIVE_LOCK_FILE.write_text(str(os.getpid()))
-        try:
-            await self.stop_daemon()
-            await asyncio.sleep(0.5)
+        await self.stop_daemon()
+        await asyncio.sleep(0.5)
 
-            try:
-                proc = await asyncio.create_subprocess_exec(
-                    "signal-cli", "-u", self.account, "-o", "json", *args,
-                    stdin=asyncio.subprocess.DEVNULL,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                )
-            except FileNotFoundError:
-                raise SignalCliNotFoundError(signal_cli_not_found_message()) from None
-            try:
-                stdout, stderr = await asyncio.wait_for(
-                    proc.communicate(), timeout=timeout + _RECEIVE_GRACE
-                )
-            except asyncio.TimeoutError:
-                # signal-cli waits forever for the account's config lock when a daemon holds it
-                await _kill_process_tree(proc)
-                raise SignalError(
-                    f"signal-cli receive did not finish within {timeout + _RECEIVE_GRACE:g}s "
-                    "(another signal-cli instance probably holds the account lock)"
-                ) from None
-        finally:
-            RECEIVE_LOCK_FILE.unlink(missing_ok=True)
+        try:
+            async with _account_lock(0):
+                try:
+                    proc = await asyncio.create_subprocess_exec(
+                        "signal-cli", "-u", self.account, "-o", "json", *args,
+                        stdin=asyncio.subprocess.DEVNULL,
+                        stdout=asyncio.subprocess.PIPE,
+                        stderr=asyncio.subprocess.PIPE,
+                    )
+                except FileNotFoundError:
+                    raise SignalCliNotFoundError(signal_cli_not_found_message()) from None
+                try:
+                    stdout, stderr = await asyncio.wait_for(
+                        proc.communicate(), timeout=timeout + _RECEIVE_GRACE
+                    )
+                except asyncio.TimeoutError:
+                    # signal-cli waits forever for the account's config lock when a daemon holds it
+                    await _kill_process_tree(proc)
+                    raise SignalError(
+                        f"signal-cli receive did not finish within {timeout + _RECEIVE_GRACE:g}s "
+                        "(another signal-cli instance probably holds the account lock)"
+                    ) from None
+        except _config.LockBusy:
+            raise ReceiveBusyError("another signal-mcp process is receiving or restarting the daemon") from None
 
         if proc.returncode != 0:
             raise SignalError(f"signal-cli receive failed: {stderr.decode().strip()}")

@@ -4,7 +4,10 @@ import json
 import os
 import re
 import subprocess
+import sys
+import time
 import zipfile
+from contextlib import contextmanager
 from pathlib import Path
 
 DAEMON_PORT = 7583
@@ -16,7 +19,9 @@ DAEMON_PID_FILE = Path.home() / ".local" / "share" / "signal-mcp" / "daemon.pid"
 # signal-cli's stderr from the last daemon start: may name numbers and contacts, owner-only.
 DAEMON_ERR_FILE = Path.home() / ".local" / "share" / "signal-mcp" / "daemon.err"
 DAEMON_MESSAGES_LOG = Path.home() / ".local" / "share" / "signal-mcp" / "daemon-messages.jsonl"
-RECEIVE_LOCK_FILE = Path.home() / ".local" / "share" / "signal-mcp" / "receive.lock"
+# Held by whoever starts or stops the daemon, or receives: one at a time across all processes.
+ACCOUNT_LOCK_FILE = Path.home() / ".local" / "share" / "signal-mcp" / "account.lock"
+RECEIVE_LOCK_FILE = ACCOUNT_LOCK_FILE  # the name server.py's status still reads it by
 WEBHOOK_CONFIG_FILE = Path.home() / ".local" / "share" / "signal-mcp" / "webhook.json"
 
 # Folders a send/upload tool is allowed to read a local file from. An incoming
@@ -279,24 +284,90 @@ def read_daemon_pid() -> int | None:
         return None
 
 
-def lock_is_live(path: Path) -> bool:
-    """True if `path` exists and holds the pid of a running process.
-
-    A killed process leaves its lock file behind; treating that as held would stop the daemon
-    from ever starting again.
-    """
-    try:
-        pid = int(path.read_text().strip())
-        os.kill(pid, 0)
-    except (FileNotFoundError, ValueError, ProcessLookupError):
-        return False
-    except PermissionError:
-        return True
-    return pid > 0
-
-
 def clear_daemon_pid() -> None:
     DAEMON_PID_FILE.unlink(missing_ok=True)
+
+
+# ── interprocess locks ───────────────────────────────────────────────────────
+# OS advisory locks: the system releases them when the holder dies, so no stale lock is possible.
+# The files are never unlinked (two processes could then each lock their own copy), and the pid
+# written into them is for a human reading it, nothing else.
+
+_WINDOWS = sys.platform == "win32"
+_LOCK_BYTE = 1024  # Windows locks bytes, and locks are mandatory there: keep the pid readable
+_LOCK_POLL = 0.05
+
+
+class LockBusy(Exception):
+    """Another holder has the lock."""
+
+
+def _try_lock(fd: int) -> bool:
+    if _WINDOWS:
+        import msvcrt
+        os.lseek(fd, _LOCK_BYTE, os.SEEK_SET)
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError:
+            return False
+        return True
+    import fcntl
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return False
+    return True
+
+
+def _unlock(fd: int) -> None:
+    if _WINDOWS:  # elsewhere closing is enough; Windows releases "some time later" without this
+        import msvcrt
+        os.lseek(fd, _LOCK_BYTE, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+
+
+@contextmanager
+def file_lock(path: Path, wait: float = 0.0, record_pid: bool = True):
+    """Hold the lock on *path*, trying for *wait* seconds; raises LockBusy. Not reentrant."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        deadline = time.monotonic() + wait
+        while not _try_lock(fd):
+            if time.monotonic() >= deadline:
+                raise LockBusy(f"{path} is held by another process")
+            time.sleep(_LOCK_POLL)
+        try:
+            if record_pid:
+                os.ftruncate(fd, 0)
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.write(fd, str(os.getpid()).encode())
+            yield
+        finally:
+            _unlock(fd)
+    finally:
+        os.close(fd)
+
+
+def file_lock_held(path: Path) -> bool:
+    if not path.exists():
+        return False
+    try:
+        with file_lock(path, record_pid=False):
+            return False
+    except LockBusy:
+        return True
+
+
+def account_lock(wait: float = 0.0):
+    return file_lock(ACCOUNT_LOCK_FILE, wait)
+
+
+def account_lock_held() -> bool:
+    return file_lock_held(ACCOUNT_LOCK_FILE)
+
+
+lock_is_live = file_lock_held  # the name server.py's status still calls it by
 
 
 # Background service paths (mirrors cli.py constants — kept here to avoid circular import)
