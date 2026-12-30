@@ -627,9 +627,30 @@ _WINDOWS: bool = os.name == "nt"
 _DAEMON_START_WINDOW: float = 45.0  # how long one call waits for signal-cli (a cold JVM takes ~15 s)
 _DAEMON_POLL: float = 0.5
 _DAEMON_RETRY_PACE: float = 10.0  # after a failed start, this process waits this long before the next
+_DAEMON_LOST_WINDOW: float = 5.0  # after our signal-cli exits with no other daemon recorded
 _DAEMON_ERR_CAP: int = 64 * 1024  # bytes of signal-cli's stderr kept per start
 _last_failed_start: float | None = None  # _clock() time of this process's last failed start
 _clock = time.monotonic  # one name, so tests can run the start window on a fake clock
+
+
+def daemon_args(account: str, port: int, receive_mode: str = "manual") -> list[str]:
+    """The signal-cli daemon command line, for every place that starts one.
+
+    manual: it receives only when asked (`receive` RPC). With on-start, signal-cli's default, it
+    takes messages off the server by itself and nothing here reads them.
+    """
+    return ["signal-cli", "-u", account, "daemon", "--http", f"localhost:{port}",
+            "--no-receive-stdout", "--receive-mode", receive_mode]
+
+
+def _note(text: str) -> None:
+    """Tell the person on stderr; a closed or absent stderr must not stop the work."""
+    if sys.stderr is None:  # print(file=None) would write to stdout, the MCP channel
+        return
+    try:
+        print(text, file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
 
 
 def _keep_errors(pipe) -> None:
@@ -885,19 +906,13 @@ class SignalClient:
             if ended:
                 await asyncio.sleep(0.5)
 
-        print(f"signal-mcp: starting signal-cli, which can take up to {_DAEMON_START_WINDOW:g} s",
-              file=sys.stderr, flush=True)
+        _note(f"signal-mcp: starting signal-cli, which can take up to {_DAEMON_START_WINDOW:g} s")
 
         # A window of its own: waiting for another daemon above may have used up the first one.
         deadline = _clock() + _DAEMON_START_WINDOW
         try:
             proc = subprocess.Popen(
-                [
-                    "signal-cli", "-u", self.account,
-                    "daemon",
-                    "--http", f"localhost:{DAEMON_PORT}",
-                    "--no-receive-stdout",
-                ],
+                daemon_args(self.account, DAEMON_PORT),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
             )
@@ -931,10 +946,17 @@ class SignalClient:
                         clear_daemon_pid()
                 # It may have lost to a daemon another process started at the same time, whose pid
                 # we may never have seen. So say it now, and raise only if none comes up.
-                print(f"signal-mcp: {failed}. Waiting in case another process is starting it.",
-                      file=sys.stderr, flush=True)
+                _note(f"signal-mcp: {failed}. Waiting in case another process is starting it.")
+                give_up = min(deadline, _clock() + _DAEMON_LOST_WINDOW)
             if _clock() >= deadline:
                 break
+            if failed and _clock() >= give_up:
+                # the full window is only worth it while another signal-cli is actually there
+                for pid in {other, read_daemon_pid()} - {None, proc.pid}:
+                    if await asyncio.to_thread(_is_signal_cli_daemon, pid) is not False:
+                        break
+                else:
+                    break
 
         if failed:
             _last_failed_start = _clock()

@@ -13,8 +13,10 @@ from pathlib import Path
 
 import click
 
-from . import __version__, store as _store
-from .client import _E164_RE, SignalClient, SignalCliNotFoundError, SignalError
+from . import __version__, config as _config, store as _store
+from .client import (
+    _DAEMON_START_WINDOW, _E164_RE, _LOCK_WAIT, SignalClient, SignalCliNotFoundError, SignalError, daemon_args,
+)
 from .config import (
     DAEMON_PORT,
     check_signal_cli_version,
@@ -762,9 +764,19 @@ def doctor():
 
 # ── daemon ────────────────────────────────────────────────────────────────────
 
+async def _until_daemon_answers(proc, port: int) -> None:
+    async with SignalClient(daemon_url=f"http://localhost:{port}/api/v1/rpc") as client:
+        deadline = time.monotonic() + _DAEMON_START_WINDOW
+        while proc.poll() is None and time.monotonic() < deadline and not await client._daemon_alive():
+            await asyncio.sleep(0.5)
+
+
 @cli.command()
 @click.option("--port", default=DAEMON_PORT, show_default=True)
-def daemon(port: int):
+@click.option("--receive-mode", type=click.Choice(["manual", "on-start"]), default="manual", show_default=True,
+              help="manual: receive when signal-mcp asks. on-start: signal-cli receives by itself "
+                   "(the behaviour before 1.45; signal-mcp can then not fetch new messages)")
+def daemon(port: int, receive_mode: str):
     """Start the signal-cli JSON-RPC daemon in the foreground."""
     try:
         account = detect_account()
@@ -774,34 +786,41 @@ def daemon(port: int):
 
     click.echo(f"Starting signal-cli daemon for {account} on port {port}…")
     click.echo("Press Ctrl+C to stop.")
-    try:
-        proc = subprocess.Popen([
-            "signal-cli", "-u", account,
-            "daemon", f"--http", f"localhost:{port}",
-            "--no-receive-stdout",
-        ])
-    except FileNotFoundError:
-        click.echo(f"Error: {signal_cli_not_found_message()}", err=True)
-        sys.exit(1)
-    save_daemon_pid(proc.pid)
+    proc = None
 
     def _handle_sigterm(signum, frame):  # pragma: no cover
         # Python's default SIGTERM disposition kills the process without
         # running `finally` blocks -- launchd sends exactly this signal on
         # every stop/restart, so without a handler the PID file below never
         # gets cleared on the realistic shutdown path (only on Ctrl+C).
-        proc.terminate()
+        if proc is not None:
+            proc.terminate()
         raise SystemExit(0)
 
     signal.signal(signal.SIGTERM, _handle_sigterm)
-    try:  # pragma: no cover
+    try:
+        # held until it answers, so nothing receives or starts another daemon while it boots
+        with _config.account_lock(_LOCK_WAIT):
+            try:
+                proc = subprocess.Popen(daemon_args(account, port, receive_mode))
+            except FileNotFoundError:
+                click.echo(f"Error: {signal_cli_not_found_message()}", err=True)
+                sys.exit(1)
+            save_daemon_pid(proc.pid)
+            run(_until_daemon_answers(proc, port))
         proc.wait()
+    except _config.LockBusy:
+        click.echo(f"Error: another signal-mcp process has been starting, stopping or receiving for "
+                   f"{_LOCK_WAIT:g} s. Try again.", err=True)
+        sys.exit(1)
     except KeyboardInterrupt:  # pragma: no cover
-        proc.terminate()
-        proc.wait()
+        if proc is not None:
+            proc.terminate()
+            proc.wait()
         click.echo("\nDaemon stopped.")
     finally:
-        clear_daemon_pid()
+        if proc is not None:
+            clear_daemon_pid()
 
 
 # ── stop ──────────────────────────────────────────────────────────────────────
