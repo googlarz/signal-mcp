@@ -874,6 +874,7 @@ class SignalClient:
     def __init__(self, account: str | None = None, daemon_url: str = DAEMON_URL):
         self._account = account
         self._daemon_url = daemon_url
+        self.daemon_receive_mode: str | None = None  # "manual"/"on-start", as the last daemon receive found it
         # Pool size matches the RPC semaphore (4 concurrent RPCs).
         # connect=2.0s is tight since the daemon is localhost; read=None lets
         # per-request timeouts (passed in each _rpc call) govern read duration.
@@ -1643,8 +1644,10 @@ class SignalClient:
                                      timeout=timeout + _RECEIVE_GRACE, restart=False)
         except SignalError as e:
             if "already being received" in str(e):
+                self.daemon_receive_mode = "on-start"
                 raise DaemonAutoReceiveError(_AUTO_RECEIVE) from e
             raise
+        self.daemon_receive_mode = "manual"
         messages = []
         for envelope in result if isinstance(result, list) else []:
             msg = await asyncio.to_thread(self._handle_envelope, envelope)

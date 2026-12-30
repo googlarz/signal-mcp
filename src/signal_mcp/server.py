@@ -36,11 +36,11 @@ from mcp.types import (
 )
 
 from .client import (
-    SignalClient, SignalError, _attachment_files, _direct_target, _one_conversation, _validate_e164,
+    DaemonAutoReceiveError, ReceiveBusyError, SignalClient, SignalError, _attachment_files, _direct_target, _one_conversation, _validate_e164,
     check_edit_text, check_end_session, check_members, check_mentions, check_poll, check_send_options,
     group_update_params, profile_params,
 )
-from .config import check_signal_cli_version, is_service_installed, lock_is_live
+from .config import check_signal_cli_version, is_service_installed
 from .tool_annotations import annotations_for
 from .webhook import check_webhook_url
 from . import __version__, config as _config, desktop as _desktop, mac_dialog as _mac_dialog, store as _store
@@ -512,14 +512,16 @@ TOOLS = [
     Tool(
         name="receive_messages",
         description=(
-            'Poll the signal-cli daemon once for newly arrived messages and save them to the local store. Normally use '
-            'get_unread instead — it polls when needed and returns unread messages in one call; use receive_direct only '
-            'if the daemon is stuck. timeout: seconds to wait (integer, default 5); max_messages: stop after this many '
-            '(default: no limit). Incoming edits and remote deletes are applied to stored messages instead of being '
-            'returned; receipts are returned but not stored. Does not mark anything read. Returns a list of messages (id,'
-            ' sender, sender_name, recipient, group_id, group_name, body, timestamp, attachments, quote_id, reactions, '
-            'is_read). If the background service already holds the receive lock, returns {note, messages} with up to 50 '
-            'unread messages from the store instead.'
+            'Receive newly arrived messages once and save them to the local store: through the running signal-cli '
+            'daemon, or by running signal-cli receive when no daemon is running. Normally use get_unread instead — it '
+            'polls when needed and returns unread messages in one call. timeout: seconds to wait (integer, default 5); '
+            'max_messages: stop after this many (default: 100). Incoming edits and remote deletes are applied to stored '
+            'messages instead of being returned; receipts are returned but not stored. Does not mark anything read. '
+            'Returns a list of messages (id, sender, sender_name, recipient, group_id, group_name, body, timestamp, '
+            'attachments, quote_id, reactions, is_read). A running background watch service does not print or post '
+            'messages this call takes. If another process is receiving, returns {note, messages} with up to 50 unread '
+            'messages from the store instead; if the daemon receives by itself (on-start mode), returns '
+            '{note, _warning, messages}.'
         ),
         inputSchema={
             "type": "object",
@@ -532,13 +534,13 @@ TOOLS = [
     Tool(
         name="receive_direct",
         description=(
-            'Troubleshooting fallback: receive messages by running signal-cli receive directly, bypassing the daemon. Use'
-            ' only when receive_messages / get_unread fail because the daemon is stuck; it stops the daemon (holding a '
-            'lock file meanwhile), runs the receive, and the daemon restarts on the next call. timeout: seconds to wait '
-            '(default 5); max_messages: stop after this many (default: no limit); ignore_attachments, ignore_stories, '
-            'ignore_avatars, ignore_stickers (all default false) skip downloading those. Received messages are saved to '
-            'the local store and remote deletes applied; nothing is marked read. Returns a list of messages in the same '
-            'shape as receive_messages; errors if signal-cli exits non-zero.'
+            'Like receive_messages, with options to skip downloads. It never stops or starts a daemon: it asks a running '
+            'daemon, and runs signal-cli receive itself only when none is running. timeout: seconds to wait (default 5); '
+            'max_messages: stop after this many (default: 100); ignore_attachments, ignore_stories, ignore_avatars, '
+            'ignore_stickers (all default false) skip downloading those. These four work only while no daemon is '
+            'running: with a daemon running the call is refused and nothing is received. Received messages are saved to '
+            'the local store and remote edits and deletes applied; nothing is marked read. Returns the same as '
+            'receive_messages; errors if signal-cli exits non-zero.'
         ),
         inputSchema={
             "type": "object",
@@ -971,8 +973,9 @@ TOOLS = [
             "out of date, or a call failed. No parameters. Read-only, local only; never starts the daemon and works "
             "while it is down. Returns {daemon_reachable, watch_service: {installed, running (a watch process exists; "
             "null if processes cannot be listed), pids, receive_lock_held, desktop_import_lock_held}, newest_stored_at "
-            "(ISO time of the newest stored message, null if none), pending_scheduled, flags: {readonly, confirm_sends, "
-            "no_admin_tools}}. For message counts and database size use store_stats."
+            "(ISO time of the newest stored message, null if none), pending_scheduled, daemon_receive_mode (manual, "
+            "on-start, or null until this server has received through the daemon), flags: {readonly, confirm_sends, "
+            "no_admin_tools, admin_tools}}. For message counts and database size use store_stats."
         ),
         inputSchema={"type": "object", "properties": {}},
     ),
@@ -3099,21 +3102,9 @@ async def call_tool(
                 timeout = int(arguments.get("timeout", 5))
             except (TypeError, ValueError):
                 return _err("timeout must be an integer number of seconds")
-            try:
-                messages = await client.receive_messages(
-                    timeout=timeout, max_messages=arguments.get("max_messages"),
-                )
-                return _ok(_messages(client, messages))
-            except Exception as e:
-                if "already being received" in str(e):
-                    # Background service is running — read from store instead
-                    from signal_mcp.store import get_unread_messages as _get_unread
-                    msgs = await asyncio.to_thread(_get_unread, client.account, 50)
-                    return _ok({
-                        "note": "Background service is running — returning unread messages from store instead.",
-                        "messages": _messages(client, msgs),
-                    })
-                raise
+            return await _received(client, lambda: client.receive_messages(
+                timeout=timeout, max_messages=arguments.get("max_messages"),
+            ))
 
         elif name == "receive_direct":
             await client._ensure_caches()
@@ -3121,15 +3112,14 @@ async def call_tool(
                 timeout = int(arguments.get("timeout", 5))
             except (TypeError, ValueError):
                 return _err("timeout must be an integer number of seconds")
-            messages = await client.receive_direct(
+            return await _received(client, lambda: client.receive_direct(
                 timeout=timeout,
                 max_messages=arguments.get("max_messages"),
                 ignore_attachments=arguments.get("ignore_attachments", False),
                 ignore_stories=arguments.get("ignore_stories", False),
                 ignore_avatars=arguments.get("ignore_avatars", False),
                 ignore_stickers=arguments.get("ignore_stickers", False),
-            )
-            return _ok(_messages(client, messages))
+            ))
 
         elif name == "list_contacts":
             contacts = await client.list_contacts(
@@ -3725,9 +3715,11 @@ async def _status(client: SignalClient) -> dict:
             "installed": is_service_installed(),
             "running": None if pids is None else bool(pids),
             "pids": pids or [],
-            "receive_lock_held": lock_is_live(_config.RECEIVE_LOCK_FILE),
-            "desktop_import_lock_held": lock_is_live(_desktop.DESKTOP_IMPORT_LOCK_FILE),
+            "receive_lock_held": _config.account_lock_held(),
+            "desktop_import_lock_held": _config.file_lock_held(_desktop.DESKTOP_IMPORT_LOCK_FILE),
         },
+        # "manual", "on-start", or null if this server has not received through the daemon yet
+        "daemon_receive_mode": client.daemon_receive_mode,
         "newest_stored_at": _store.get_stats()["newest"],
         "pending_scheduled": sum(job["status"] == "pending" for job in _store.list_scheduled_messages()),
         "flags": {"readonly": _READONLY, "confirm_sends": _CONFIRM_SENDS, "no_admin_tools": _NO_ADMIN_TOOLS,
@@ -3742,6 +3734,7 @@ _SERVICE_WARNING = (
 
 _FRESHEN_COOLDOWN = 30.0   # seconds — don't poll more than once per 30s
 _last_freshen_at: float = 0.0
+_freshen_problem: str | None = None   # why the last poll failed, repeated until the next one
 
 
 async def _freshen_store(client: SignalClient) -> str | None:
@@ -3750,21 +3743,39 @@ async def _freshen_store(client: SignalClient) -> str | None:
     Debounced: skips the poll if one completed within the last 30 seconds,
     so back-to-back tool calls (get_unread → list_conversations) only poll once.
 
-    Returns a warning string when the service is absent, None when it is present.
+    Returns None when the service is present, else a warning that says so and why the last poll failed.
     """
-    global _last_freshen_at
+    global _last_freshen_at, _freshen_problem
     if is_service_installed():
         return None
     import time
     now = time.monotonic()
-    if now - _last_freshen_at < _FRESHEN_COOLDOWN:
-        return _SERVICE_WARNING  # still fresh from recent poll
-    _last_freshen_at = now   # stamp BEFORE the await — concurrent calls see it as in-flight
+    if now - _last_freshen_at >= _FRESHEN_COOLDOWN:
+        _last_freshen_at = now   # stamp BEFORE the await — concurrent calls see it as in-flight
+        problem = None
+        try:
+            await client.receive_messages(timeout=2)
+        except ReceiveBusyError:
+            pass  # whoever is receiving stores what arrives
+        except DaemonAutoReceiveError as e:
+            problem = str(e)
+        except Exception as e:
+            problem = f"Checking for new messages failed: {str(e) or type(e).__name__}"
+        _freshen_problem = problem
+    return " ".join(filter(None, (_freshen_problem, _SERVICE_WARNING)))
+
+
+async def _received(client: SignalClient, receive):
+    """Answer a receive tool; when nothing can be received, hand over what the store has and say why."""
     try:
-        await client.receive_messages(timeout=2)
-    except Exception:
-        pass  # service just started receiving, or daemon not ready — best effort
-    return _SERVICE_WARNING
+        return _ok(_messages(client, await receive()))
+    except ReceiveBusyError as e:
+        answer = {"note": f"Nothing was received: {e}. These are the unread messages already in the store."}
+    except DaemonAutoReceiveError as e:
+        answer = {"note": "Nothing was received. These are the unread messages already in the store.",
+                  "_warning": str(e)}
+    unread = await client.get_unread_messages(limit=50)
+    return _ok(answer | {"messages": _messages(client, unread)})
 
 
 app.add_request_handler("tools/list", RequestParams, _list_tools)

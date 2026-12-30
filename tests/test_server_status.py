@@ -24,7 +24,6 @@ def client(monkeypatch, tmp_path):
     if getattr(store._thread_local, "conn", None) is not None:
         store._thread_local.conn.close()
         store._thread_local.conn = None
-    monkeypatch.setattr(config_mod, "RECEIVE_LOCK_FILE", tmp_path / "receive.lock")
     monkeypatch.setattr(config_mod, "ACCOUNT_LOCK_FILE", tmp_path / "receive.lock")
     monkeypatch.setattr(desktop_mod, "DESKTOP_IMPORT_LOCK_FILE", tmp_path / "import.lock")
     monkeypatch.setattr(server, "is_service_installed", lambda: True)

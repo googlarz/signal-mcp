@@ -293,19 +293,19 @@ def test_send_roots_env_override(monkeypatch, tmp_path):
         importlib.reload(config_mod)
 
 
-def test_lock_is_live(tmp_path):
+def test_file_lock_held(tmp_path):
     """Held means an open OS lock; what the file says (a dead or a live pid) does not matter."""
     import os
 
-    from signal_mcp.config import file_lock, lock_is_live
+    from signal_mcp.config import file_lock, file_lock_held
 
     lock = tmp_path / "x.lock"
-    assert lock_is_live(lock) is False  # missing
+    assert file_lock_held(lock) is False  # missing
     assert not lock.exists()
     with file_lock(lock):
-        assert lock_is_live(lock) is True
+        assert file_lock_held(lock) is True
     lock.write_text(str(os.getpid()))
-    assert lock_is_live(lock) is False  # nobody holds it
+    assert file_lock_held(lock) is False  # nobody holds it
 
 
 # ── state files are the owner's only ─────────────────────────────────────────

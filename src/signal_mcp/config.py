@@ -25,7 +25,6 @@ DAEMON_MESSAGES_LOG = Path.home() / ".local" / "share" / "signal-mcp" / "daemon-
 FAILED_ENVELOPES_FILE = Path.home() / ".local" / "share" / "signal-mcp" / "failed-envelopes.jsonl"
 # Held by whoever starts or stops the daemon, or receives: one at a time across all processes.
 ACCOUNT_LOCK_FILE = Path.home() / ".local" / "share" / "signal-mcp" / "account.lock"
-RECEIVE_LOCK_FILE = ACCOUNT_LOCK_FILE  # the name server.py's status still reads it by
 WEBHOOK_CONFIG_FILE = Path.home() / ".local" / "share" / "signal-mcp" / "webhook.json"
 
 # Folders a send/upload tool is allowed to read a local file from. An incoming
@@ -410,7 +409,6 @@ def account_lock_held() -> bool:
     return file_lock_held(ACCOUNT_LOCK_FILE)
 
 
-lock_is_live = file_lock_held  # the name server.py's status still calls it by
 
 
 # Background service paths (mirrors cli.py constants — kept here to avoid circular import)

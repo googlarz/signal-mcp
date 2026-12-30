@@ -1384,17 +1384,16 @@ async def test_tool_receive_messages_service_conflict_falls_back(monkeypatch):
     monkeypatch.setattr(_client_mod, "_group_cache_loaded", True)
     monkeypatch.setattr(_client_mod, "_group_cache_at", _time.monotonic())
 
-    # Simulate "already being received" error from daemon
+    # The daemon receives by itself
     async def _fail_receive(*a, **kw):
-        from signal_mcp.client import SignalError
-        raise SignalError("Receive command cannot be used if messages are already being received.")
+        raise _client_mod.DaemonAutoReceiveError("restart it with --receive-mode manual")
 
     monkeypatch.setattr(_srv._client, "receive_messages", _fail_receive)
 
     result = await call_tool("receive_messages", {})
     data = json.loads(result[0].text)
     assert "note" in data
-    assert "service" in data["note"].lower()
+    assert "--receive-mode manual" in data["_warning"]
     assert "messages" in data
 
 
@@ -1422,7 +1421,7 @@ async def test_freshen_store_cooldown_skips_poll(monkeypatch):
 
 @respx.mock
 @pytest.mark.asyncio
-async def test_freshen_store_swallows_receive_exception(monkeypatch):
+async def test_freshen_store_does_not_raise_receive_errors(monkeypatch):
     """_freshen_store must not propagate exceptions from receive_messages."""
     import time as _time
     import signal_mcp.server as _srv
