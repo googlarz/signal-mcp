@@ -23,7 +23,7 @@ from signal_mcp.cli import cli
 from signal_mcp.client import SignalClient, SignalError
 from signal_mcp.config import DAEMON_URL
 from signal_mcp.models import Message, SendResult
-from tests.conftest import call_tool
+from tests.conftest import FakeReceiveProc, call_tool
 
 
 def rpc_ok(result) -> dict:
@@ -364,16 +364,13 @@ async def test_receive_messages_max_messages(client):
     await client.receive_messages(timeout=2, max_messages=3)
     assert sent(route)["params"] == {"timeout": 2, "maxMessages": 3}
     await client.receive_messages(timeout=2)
-    assert sent(route)["params"] == {"timeout": 2}
+    assert sent(route)["params"] == {"timeout": 2, "maxMessages": 100}
 
 
 @pytest.mark.asyncio
 async def test_receive_direct_flags(client, monkeypatch, tmp_path):
     monkeypatch.setattr(client, "stop_daemon", AsyncMock(return_value=True))
-    proc = MagicMock()
-    proc.communicate = AsyncMock(return_value=(b"", b""))
-    proc.returncode = 0
-    exec_mock = AsyncMock(return_value=proc)
+    exec_mock = AsyncMock(return_value=FakeReceiveProc())
 
     async def no_sleep(*_a, **_kw):
         return None

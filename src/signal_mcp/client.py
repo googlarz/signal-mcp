@@ -779,6 +779,15 @@ async def _kill_process_tree(proc) -> None:
 
 _RECEIVE_GRACE: float = 30.0      # seconds `signal-cli receive` may overrun its own --timeout
 _FAILED_ENVELOPES_CAP = 5 * 1024 * 1024
+_RECEIVE_BATCH = 100              # messages per receive unless the caller says otherwise
+_LINE_LIMIT = 16 * 1024 * 1024    # one envelope per line of `signal-cli -o json receive`
+_IGNORE_FLAGS = ("ignore_attachments", "ignore_stories", "ignore_avatars", "ignore_stickers")
+_AUTO_RECEIVE = (
+    "The signal-cli daemon receives messages by itself (--receive-mode on-start), so they can't be "
+    "fetched and are not stored. Restart it with `signal-mcp daemon`, or add `--receive-mode manual` "
+    "to the `signal-cli daemon` command in its service file."
+)
+_NOT_RUNNING = "signal-cli daemon not running. Run: signal-mcp daemon"
 _LOCK_WAIT: float = 35.0          # how long a daemon start or stop waits for the account lock
 
 
@@ -1086,7 +1095,10 @@ class SignalClient:
 
     # ── JSON-RPC core ─────────────────────────────────────────────────────────
 
-    async def _rpc(self, method: str, params: dict | None = None, timeout: float = 10.0) -> dict:
+    async def _rpc(
+        self, method: str, params: dict | None = None, timeout: float = 10.0, restart: bool = True,
+    ) -> dict:
+        """One JSON-RPC call. restart: start the daemon and try once more if nothing is listening."""
         payload: dict = {
             "jsonrpc": "2.0",
             "method": method,
@@ -1106,18 +1118,26 @@ class SignalClient:
                     r.raise_for_status()
                     break
                 except httpx.ConnectError:
+                    if not restart:
+                        raise DaemonUnreachableError(_NOT_RUNNING) from None
                     if attempt == 0:
                         # Daemon may have crashed — try to restart before the second attempt.
                         # force=True: we just observed a live connection failure, so the
                         # TTL fast path (which assumes recent health) must not short-circuit this.
-                        await self.ensure_daemon(force=True)
+                        try:
+                            await self.ensure_daemon(force=True)
+                        except SignalCliNotFoundError:
+                            raise
+                        except SignalError as e:  # nothing was sent: there was nothing to send it to
+                            raise DaemonUnreachableError(str(e)) from e
                 except httpx.TimeoutException as e:
                     # httpx timeout messages are often empty, so spell out what happened.
                     msg = f"signal-cli did not answer '{method}' in time (timed out after {timeout:g}s)."
                     never_left = isinstance(e, (httpx.ConnectTimeout, httpx.PoolTimeout))
                     if method in _DELIVERY_METHODS and not never_left:
                         msg += _MAY_HAVE_SENT
-                    raise SignalError(msg) from e
+                    error = DaemonUnreachableError if isinstance(e, httpx.ConnectTimeout) else SignalError
+                    raise error(msg) from e
                 except (httpx.ReadError, httpx.WriteError, httpx.CloseError, httpx.RemoteProtocolError,
                         httpx.DecodingError) as e:
                     # the request may already have reached signal-cli, so never retry it here
@@ -1129,7 +1149,7 @@ class SignalClient:
                         msg += _uncertain(method)  # it may have failed only after taking effect
                     raise SignalError(msg) from e
             else:
-                raise SignalError("signal-cli daemon not running. Run: signal-mcp daemon")
+                raise DaemonUnreachableError(_NOT_RUNNING)
 
         try:
             body = r.json()
@@ -1545,17 +1565,122 @@ class SignalClient:
 
     async def receive_messages(self, timeout: int = 5, max_messages: int | None = None) -> list[Message]:
         """Poll for new messages and persist them to local store."""
-        # The daemon's receive RPC only takes timeout/maxMessages (ReceiveParams);
-        # the ignore-* switches are daemon start-up options there.
-        params: dict = {"timeout": timeout}
-        if max_messages:
-            params["maxMessages"] = max_messages
-        result = await self._rpc("receive", params, timeout=timeout + 5.0)
+        return await self.receive(timeout=timeout, max_messages=max_messages)
+
+    async def receive(
+        self, timeout: int = 5, max_messages: int | None = None, wait_for_lock: float = 0.0, **ignore_flags
+    ) -> list[Message]:
+        """Receive through the daemon or directly; returns newly stored messages plus receipts.
+
+        Asks the daemon if one answers, else runs `signal-cli receive`; it never starts or stops
+        a daemon. wait_for_lock: seconds to wait while another process starts, stops or receives
+        before raising ReceiveBusyError. ignore_flags: signal-cli's ignore-* switches, for the
+        direct receive only (a daemon takes them when it starts).
+        """
+        if unknown := set(ignore_flags) - set(_IGNORE_FLAGS):
+            raise TypeError(f"unknown receive options: {', '.join(sorted(unknown))}")
+        limit = max_messages or _RECEIVE_BATCH
+        try:
+            async with _account_lock(wait_for_lock):
+                if await self._daemon_alive():
+                    return await self._receive_from_daemon(timeout, limit)
+                flags = [f"--{name.replace('_', '-')}" for name in _IGNORE_FLAGS if ignore_flags.get(name)]
+                return await self._receive_with_signal_cli(timeout, limit, flags)
+        except _config.LockBusy:
+            raise ReceiveBusyError(
+                "another signal-mcp process is receiving, or starting or stopping the daemon") from None
+
+    async def receive_direct(
+        self,
+        timeout: int = 5,
+        max_messages: int | None = None,
+        ignore_attachments: bool = False,
+        ignore_stories: bool = False,
+        ignore_avatars: bool = False,
+        ignore_stickers: bool = False,
+    ) -> list[Message]:
+        """receive(), with the direct receive's options spelled out."""
+        return await self.receive(
+            timeout=timeout, max_messages=max_messages, ignore_attachments=ignore_attachments,
+            ignore_stories=ignore_stories, ignore_avatars=ignore_avatars, ignore_stickers=ignore_stickers,
+        )
+
+    async def _receive_from_daemon(self, timeout: int, limit: int) -> list[Message]:
+        # The daemon's receive RPC only takes timeout/maxMessages (ReceiveParams). Its timeout is the
+        # quiet time that ends the call; an HTTP timeout here would throw away what it took.
+        try:
+            result = await self._rpc("receive", {"timeout": timeout, "maxMessages": limit},
+                                     timeout=timeout + _RECEIVE_GRACE, restart=False)
+        except SignalError as e:
+            if "already being received" in str(e):
+                raise DaemonAutoReceiveError(_AUTO_RECEIVE) from e
+            raise
         messages = []
         for envelope in result if isinstance(result, list) else []:
             msg = await asyncio.to_thread(self._handle_envelope, envelope)
             if msg:
                 messages.append(msg)
+        return messages
+
+    async def _receive_with_signal_cli(self, timeout: int, limit: int, flags: list[str]) -> list[Message]:
+        """Run `signal-cli receive`, handling each envelope as it is printed.
+
+        signal-cli has acknowledged what it prints, so whatever was read stays stored however the
+        process ends.
+        """
+        args = ["receive", "--timeout", str(timeout), "--max-messages", str(limit), *flags]
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "signal-cli", "-u", self.account, "-o", "json", *args,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                limit=_LINE_LIMIT,
+            )
+        except FileNotFoundError:
+            raise SignalCliNotFoundError(signal_cli_not_found_message()) from None
+
+        messages: list[Message] = []
+
+        async def handle(raw: bytes) -> None:
+            if msg := await asyncio.to_thread(self._handle_line, raw.decode(errors="replace")):
+                messages.append(msg)
+
+        def saved() -> str:
+            count = sum(not m.receipt_type for m in messages)
+            return f"{count} new message{'' if count == 1 else 's'} read before that {'was' if count == 1 else 'were'} saved"
+
+        errors = asyncio.ensure_future(proc.stderr.read())
+        timed_out = False
+        quiet = timeout + _RECEIVE_GRACE  # --timeout is the silence that ends it, so time each line
+        try:
+            while True:
+                try:
+                    line = await asyncio.wait_for(proc.stdout.readline(), quiet)
+                except ValueError:  # longer than _LINE_LIMIT; the reader has dropped it
+                    logger.error("signal-cli printed a line longer than %s bytes; it was dropped", _LINE_LIMIT)
+                    continue
+                if not line:
+                    break
+                await handle(line)
+            await asyncio.wait_for(proc.wait(), quiet)
+            stderr = await asyncio.wait_for(errors, quiet)
+        except asyncio.TimeoutError:
+            timed_out = True  # e.g. waiting for the config lock a daemon holds, which it does forever
+        finally:
+            if proc.returncode is None:  # hung, or we were cancelled
+                await _kill_process_tree(proc)
+                with contextlib.suppress(asyncio.TimeoutError):
+                    for line in (await asyncio.wait_for(proc.stdout.read(), 5)).splitlines():
+                        await handle(line)
+            errors.cancel()
+
+        if timed_out:
+            raise SignalError(
+                f"signal-cli receive did not finish within {quiet:g}s "
+                f"(another signal-cli instance probably holds the account lock); {saved()}")
+        if proc.returncode != 0:
+            raise SignalError(f"signal-cli receive failed: {stderr.decode(errors='replace').strip()}; {saved()}")
         return messages
 
     def _handle_envelope(self, envelope: dict) -> Message | None:
@@ -1636,75 +1761,6 @@ class SignalClient:
             )
             return True
         return False
-
-    async def receive(
-        self, timeout: int = 5, max_messages: int | None = None, wait_for_lock: float = 0.0, **ignore_flags
-    ) -> list[Message]:
-        """Receive through the daemon or directly; returns newly stored messages plus receipts."""
-        raise NotImplementedError
-
-    async def receive_direct(
-        self,
-        timeout: int = 5,
-        max_messages: int | None = None,
-        ignore_attachments: bool = False,
-        ignore_stories: bool = False,
-        ignore_avatars: bool = False,
-        ignore_stickers: bool = False,
-    ) -> list[Message]:
-        """Receive messages by calling signal-cli directly (no daemon).
-
-        Stops any running daemon first, then invokes ``signal-cli receive`` as a
-        subprocess while holding the account lock.
-        """
-        args = ["receive", "--timeout", str(timeout)]
-        if max_messages:
-            args += ["--max-messages", str(max_messages)]
-        for flag, on in (
-            ("--ignore-attachments", ignore_attachments),
-            ("--ignore-stories", ignore_stories),
-            ("--ignore-avatars", ignore_avatars),
-            ("--ignore-stickers", ignore_stickers),
-        ):
-            if on:
-                args.append(flag)
-
-        await self.stop_daemon()
-        await asyncio.sleep(0.5)
-
-        try:
-            async with _account_lock(0):
-                try:
-                    proc = await asyncio.create_subprocess_exec(
-                        "signal-cli", "-u", self.account, "-o", "json", *args,
-                        stdin=asyncio.subprocess.DEVNULL,
-                        stdout=asyncio.subprocess.PIPE,
-                        stderr=asyncio.subprocess.PIPE,
-                    )
-                except FileNotFoundError:
-                    raise SignalCliNotFoundError(signal_cli_not_found_message()) from None
-                try:
-                    stdout, stderr = await asyncio.wait_for(
-                        proc.communicate(), timeout=timeout + _RECEIVE_GRACE
-                    )
-                except asyncio.TimeoutError:
-                    # signal-cli waits forever for the account's config lock when a daemon holds it
-                    await _kill_process_tree(proc)
-                    raise SignalError(
-                        f"signal-cli receive did not finish within {timeout + _RECEIVE_GRACE:g}s "
-                        "(another signal-cli instance probably holds the account lock)"
-                    ) from None
-        except _config.LockBusy:
-            raise ReceiveBusyError("another signal-mcp process is receiving or restarting the daemon") from None
-
-        if proc.returncode != 0:
-            raise SignalError(f"signal-cli receive failed: {stderr.decode().strip()}")
-
-        messages: list[Message] = []
-        for line in stdout.decode(errors="replace").strip().splitlines():
-            if msg := await asyncio.to_thread(self._handle_line, line):
-                messages.append(msg)
-        return messages
 
     def _handle_line(self, line: str) -> Message | None:
         """One line of `signal-cli -o json receive`."""
@@ -2321,6 +2377,8 @@ class SignalClient:
                     yield msg
             except asyncio.CancelledError:
                 return
+            except (DaemonAutoReceiveError, SignalCliNotFoundError):
+                raise  # polling again can't help
             except Exception:
                 await asyncio.sleep(poll_interval)
 

@@ -56,7 +56,7 @@ async def test_receive_with_empty_numbers_uses_defaults(value):
     assert not out.startswith("Error"), out
     sent = [r for r in (c.request.read() for c in route.calls) if b'"receive"' in r]
     assert b'"timeout":5' in sent[0].replace(b" ", b"")
-    assert b"maxMessages" not in sent[0]
+    assert b'"maxMessages":100' in sent[0].replace(b" ", b"")  # the client's default
 
 
 @respx.mock

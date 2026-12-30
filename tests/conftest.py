@@ -86,6 +86,29 @@ def isolate_live_service_state(monkeypatch, tmp_path_factory):
     monkeypatch.setattr(asyncio, "create_subprocess_exec", _no_real_programs(real_exec))
 
 
+class FakeReceiveProc:
+    """A `signal-cli receive` process: prints *stdout* and exits, or stays running with hang=True."""
+
+    def __init__(self, stdout: bytes = b"", stderr: bytes = b"", returncode: int = 0, hang: bool = False):
+        import asyncio
+        self.stdout, self.stderr = asyncio.StreamReader(), asyncio.StreamReader()
+        self.stdout.feed_data(stdout)
+        self.stderr.feed_data(stderr)
+        self.stderr.feed_eof()
+        if not hang:
+            self.stdout.feed_eof()
+        self.returncode, self._exit, self.pid = None, returncode, 4242
+
+    async def wait(self):
+        if self.returncode is None:
+            self.returncode = self._exit
+        return self.returncode
+
+    def kill(self):
+        self.returncode = -9
+        self.stdout.feed_eof()
+
+
 async def call_tool(name: str, arguments: dict):
     """Thin shim so existing tests keep their (name, args) call signature."""
     return (await _call_tool(None, CallToolRequestParams(name=name, arguments=arguments))).content
