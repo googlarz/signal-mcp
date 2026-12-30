@@ -332,7 +332,10 @@ def _migrate() -> None:
 
 
 def _extras_json(msg: Message) -> str | None:
-    return json.dumps(msg.extras) if msg.extras else None
+    # the disappearing timer has no column of its own
+    timer = {"expires_in_seconds": msg.expires_in_seconds} if msg.expires_in_seconds else {}
+    extras = timer | msg.extras
+    return json.dumps(extras) if extras else None
 
 
 # Identifiers that can prove two authors (or recipients) are different people: only two of one kind.
@@ -920,6 +923,7 @@ def _rows_to_messages(conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> list
     cols = rows[0].keys()
     has_recipient = "recipient" in cols
     has_extras = "extras" in cols
+    extras = [json.loads(r["extras"]) if has_extras and r["extras"] else {} for r in rows]
     return [
         Message(
             id=r["id"],
@@ -931,9 +935,10 @@ def _rows_to_messages(conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> list
             quote_id=r["quote_id"],
             is_read=bool(r["is_read"]),
             attachments=att_map.get(r["id"], []),
-            extras=json.loads(r["extras"]) if has_extras and r["extras"] else {},
+            expires_in_seconds=extra.get("expires_in_seconds"),
+            extras=extra,
         )
-        for r in rows
+        for r, extra in zip(rows, extras)
     ]
 
 

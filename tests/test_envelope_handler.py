@@ -120,3 +120,14 @@ def test_the_kept_envelopes_are_capped(client, monkeypatch, caplog):
         client._handle_envelope(bad)
     assert 0 < config.FAILED_ENVELOPES_FILE.stat().st_size <= 300
     assert "full" in caplog.text and "yyyy" not in caplog.text
+
+
+@pytest.mark.parametrize("envelope", [
+    {"source": ALICE, "timestamp": TS, "dataMessage": {"message": "x", "expiresInSeconds": 60}},
+    {"source": OWN, "timestamp": TS, "syncMessage": {"sentMessage": {
+        "destination": ALICE, "timestamp": TS, "message": "x", "expiresInSeconds": 60}}},
+], ids=["incoming", "sync"])
+def test_the_disappearing_timer_is_kept(client, envelope):
+    client._handle_envelope({"envelope": envelope})
+    (stored,) = store.get_conversation(ALICE)
+    assert stored.expires_in_seconds == 60 and stored.to_dict()["expires_in_seconds"] == 60

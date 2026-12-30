@@ -1846,6 +1846,7 @@ class SignalClient:
                 group_id=data_message.get("groupInfo", {}).get("groupId"),
                 quote_id=str(quote["id"]) if quote.get("id") else None,
                 is_read=True,  # sent by us, already "read"
+                expires_in_seconds=data_message.get("expiresInSeconds") or None,
                 extras=_parse_extras(data_message),
             )
 

@@ -1242,7 +1242,7 @@ def _make_sync_patches(tmp_path, messages=None, *, last_sync=None):
     stack.enter_context(patch("signal_mcp.desktop._decrypt_db_to_temp", return_value=fake_plain))
     stack.enter_context(patch("signal_mcp.desktop._read_messages_from_plain_db", return_value=msgs))
     mock_store = MagicMock()
-    mock_store.get_meta.return_value = last_sync
+    mock_store.get_meta.side_effect = lambda key: last_sync if key == "desktop_last_sync" else None
     mock_store.save_message.return_value = True
     mock_store.save_messages_batch.return_value = (1, 0)
     stack.enter_context(patch("signal_mcp.desktop._store", mock_store))
@@ -1278,7 +1278,7 @@ def test_sync_from_desktop_incremental(tmp_path):
     captured_since = {}
     original_read = None
 
-    def capture_read(db, own_number="", since_ms=0):
+    def capture_read(db, own_number="", since_ms=0, after_received=0):
         captured_since["since_ms"] = since_ms
         return [msg]
 
