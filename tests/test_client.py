@@ -924,6 +924,8 @@ async def test_receive_stream_yields_messages(client):
 
     def side_effect(request):
         nonlocal call_count
+        if json.loads(request.content)["method"] == "version":
+            return httpx.Response(200, json=rpc_ok({"version": "0.14.11"}))
         call_count += 1
         if call_count == 1:
             return httpx.Response(200, json=rpc_ok([{

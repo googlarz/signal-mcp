@@ -48,7 +48,7 @@ def test_watch_unknown_confirm_sends_means_on(monkeypatch, capsys):
 def test_watch_send_scheduled_env(monkeypatch, value, expected):
     monkeypatch.setenv("SIGNAL_MCP_SEND_SCHEDULED", value)
     with patch("signal_mcp.cli.SignalClient") as client_class, patch("signal_mcp.cli._WatchScheduler") as scheduler, \
-            patch("signal_mcp.desktop.SIGNAL_DB") as db, patch("signal_mcp.cli.is_service_installed", return_value=False):
+            patch("signal_mcp.desktop.SIGNAL_DB") as db:
         db.exists.return_value = False
         client = client_class.return_value.__aenter__.return_value
         client.receive_direct = AsyncMock(side_effect=KeyboardInterrupt)
@@ -129,10 +129,8 @@ def test_receive_errors(name):
 
 
 @pytest.mark.asyncio
-async def test_receive_is_a_stub():
+async def test_receive_signature():
     params = inspect.signature(client_mod.SignalClient.receive).parameters
     assert [(n, p.default) for n, p in params.items() if n not in ("self", "ignore_flags")] == [
         ("timeout", 5), ("max_messages", None), ("wait_for_lock", 0.0)]
     assert params["ignore_flags"].kind is inspect.Parameter.VAR_KEYWORD
-    with pytest.raises(NotImplementedError):
-        await client_mod.SignalClient(account="+100").receive()

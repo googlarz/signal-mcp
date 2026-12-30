@@ -2,7 +2,7 @@
 #
 # Quick start:
 #   1. Link your Signal account (run once):
-#        docker compose run --rm signal-mcp signal-cli link --name "MyServer"
+#        docker compose run --rm --entrypoint signal-cli signal-mcp link --name "MyServer"
 #        # Scan the displayed QR code in the Signal app, then press Ctrl+C.
 #
 #   2. Start the MCP server:

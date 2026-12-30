@@ -5,6 +5,8 @@ import subprocess
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import os
+
 import pytest
 
 import signal_mcp.config as config_mod
@@ -292,19 +294,76 @@ def test_send_roots_env_override(monkeypatch, tmp_path):
 
 
 def test_lock_is_live(tmp_path):
+    """Held means an open OS lock; what the file says (a dead or a live pid) does not matter."""
     import os
-    import subprocess
-    import sys
 
-    from signal_mcp.config import lock_is_live
+    from signal_mcp.config import file_lock, lock_is_live
 
     lock = tmp_path / "x.lock"
     assert lock_is_live(lock) is False  # missing
+    assert not lock.exists()
+    with file_lock(lock):
+        assert lock_is_live(lock) is True
     lock.write_text(str(os.getpid()))
-    assert lock_is_live(lock) is True
-    lock.write_text("garbage")
-    assert lock_is_live(lock) is False
-    proc = subprocess.Popen([sys.executable, "-c", "pass"])
-    proc.wait()
-    lock.write_text(str(proc.pid))
-    assert lock_is_live(lock) is False  # killed process left its lock behind
+    assert lock_is_live(lock) is False  # nobody holds it
+
+
+# ── state files are the owner's only ─────────────────────────────────────────
+
+def _mode(path):
+    import stat
+    return stat.S_IMODE(path.stat().st_mode)
+
+
+@pytest.fixture
+def loose_state(monkeypatch, tmp_path):
+    """A state folder and files as an older version left them: readable by others."""
+    state = tmp_path / "state"
+    state.mkdir()
+    state.chmod(0o755)
+    monkeypatch.setattr(config_mod, "STATE_DIR", state)
+    monkeypatch.setattr(config_mod, "DAEMON_PID_FILE", state / "daemon.pid")
+    monkeypatch.setattr(config_mod, "WEBHOOK_CONFIG_FILE", state / "webhook.json")
+    for name in ("daemon.pid", "webhook.json", "watch.log", "watch.err"):
+        (state / name).write_text("old")
+        (state / name).chmod(0o644)
+    return state
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX modes")
+@pytest.mark.parametrize("write, name", [
+    (lambda: config_mod.save_daemon_pid(1), "daemon.pid"),
+    (lambda: config_mod.set_webhook_url("http://localhost:1/hook"), "webhook.json"),
+])
+def test_state_files_are_written_owner_only(loose_state, write, name):
+    write()
+    assert _mode(loose_state) == 0o700 and _mode(loose_state / name) == 0o600
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX modes")
+def test_the_watcher_logs_are_made_private(loose_state):
+    config_mod.private_logs()
+    assert _mode(loose_state) == 0o700
+    assert [_mode(loose_state / n) for n in ("watch.log", "watch.err")] == [0o600, 0o600]
+    assert (loose_state / "watch.log").read_text() == "old"
+
+    (loose_state / "watch.log").unlink()
+    config_mod.private_logs()
+    assert not (loose_state / "watch.log").exists()
+    config_mod.private_logs(create=True)  # so the service manager appends to a private file
+    assert _mode(loose_state / "watch.log") == 0o600
+
+
+@pytest.mark.skipif(os.name == "nt", reason="POSIX modes")
+def test_a_lock_and_the_store_tighten_the_folder(loose_state, monkeypatch):
+    from signal_mcp import store
+
+    with config_mod.file_lock(loose_state / "account.lock"):
+        assert _mode(loose_state) == 0o700
+    loose_state.chmod(0o755)
+    monkeypatch.setattr(store, "DB_PATH", loose_state / "messages.db")
+    monkeypatch.setattr(store, "_initialized_paths", set())
+    monkeypatch.setattr(store, "_thread_local", type(store._thread_local)())
+    store.init_db()
+    store._thread_local.conn.close()
+    assert _mode(loose_state) == 0o700 and _mode(loose_state / "messages.db") == 0o600

@@ -39,6 +39,11 @@ def reset_client(monkeypatch, tmp_path):
         pass
 
     monkeypatch.setattr(client, "ensure_daemon", noop)
+
+    async def alive():
+        return True
+
+    monkeypatch.setattr(client, "_daemon_alive", alive)
     return client
 
 

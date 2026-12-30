@@ -11,6 +11,8 @@ import pytest
 import respx
 
 import signal_mcp.client as client_mod
+import signal_mcp.config as config_mod
+from tests.conftest import FakeReceiveProc
 import signal_mcp.store as _store_mod
 from signal_mcp.client import SignalCliNotFoundError, SignalClient, SignalError
 from signal_mcp.config import DAEMON_URL
@@ -45,9 +47,8 @@ def reset_caches(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
-def isolate_receive_lock(monkeypatch, tmp_path):
+def isolate_from_the_watcher(monkeypatch):
     """Keep the real background watcher from short-circuiting daemon tests."""
-    monkeypatch.setattr(client_mod, "RECEIVE_LOCK_FILE", tmp_path / "receive.lock")
     monkeypatch.setattr(client_mod, "is_service_installed", lambda: False)
 
 
@@ -1013,9 +1014,7 @@ async def test_rpc_succeeds_when_all_results_success(client):
 async def test_receive_direct_raises_on_nonzero_exit(client, monkeypatch):
     monkeypatch.setattr(client, "stop_daemon", AsyncMock(return_value=True))
 
-    proc_mock = MagicMock()
-    proc_mock.communicate = AsyncMock(return_value=(b"", b"error: not registered"))
-    proc_mock.returncode = 1
+    proc_mock = FakeReceiveProc(stderr=b"error: not registered", returncode=1)
 
     async def fake_sleep(*_a, **_kw):
         return None
@@ -1032,36 +1031,26 @@ async def test_receive_direct_kills_a_hung_receive_and_releases_the_lock(client,
     # moment; without a deadline the watch service hangs with it.
     monkeypatch.setattr(client, "stop_daemon", AsyncMock(return_value=True))
     monkeypatch.setattr(client_mod, "_RECEIVE_GRACE", 0.05)
-    lock = tmp_path / "receive.lock"
-    monkeypatch.setattr(client_mod, "RECEIVE_LOCK_FILE", lock)
 
-    async def hang():
-        await asyncio.Event().wait()
-
-    proc_mock = MagicMock()
-    proc_mock.communicate = hang
-    proc_mock.kill = MagicMock()
-    proc_mock.wait = AsyncMock(return_value=-9)
+    proc_mock = FakeReceiveProc(hang=True)
 
     with patch("signal_mcp.client.asyncio.create_subprocess_exec", AsyncMock(return_value=proc_mock)):
         with pytest.raises(SignalError, match="did not finish"):
             await client.receive_direct(timeout=0)
 
-    proc_mock.kill.assert_called_once()
-    assert not lock.exists()
+    assert proc_mock.returncode == -9
+    assert not config_mod.account_lock_held()
 
 
 @pytest.mark.asyncio
 async def test_stale_receive_lock_does_not_block_daemon_start(client, monkeypatch, tmp_path):
-    """A receive.lock left by a killed process must not stop ensure_daemon from starting signal-cli."""
+    """A lock file left by a killed process must not stop ensure_daemon from starting signal-cli."""
     import subprocess
     import sys
 
     dead = subprocess.Popen([sys.executable, "-c", "pass"])
     dead.wait()
-    lock = tmp_path / "receive.lock"
-    lock.write_text(str(dead.pid))
-    monkeypatch.setattr(client_mod, "RECEIVE_LOCK_FILE", lock)
+    config_mod.ACCOUNT_LOCK_FILE.write_text(str(dead.pid))
     monkeypatch.setattr(client_mod, "is_service_installed", lambda: False)
     monkeypatch.setattr(client_mod, "_daemon_last_ok_at", 0.0)
     monkeypatch.setattr(client, "_daemon_alive", AsyncMock(return_value=False))
@@ -1093,9 +1082,7 @@ async def test_stop_daemon_only_signals_the_listener(client, monkeypatch):
 async def test_receive_direct_succeeds_on_zero_exit(client, monkeypatch):
     monkeypatch.setattr(client, "stop_daemon", AsyncMock(return_value=True))
 
-    proc_mock = MagicMock()
-    proc_mock.communicate = AsyncMock(return_value=(b"", b""))
-    proc_mock.returncode = 0
+    proc_mock = FakeReceiveProc()
 
     async def fake_sleep(*_a, **_kw):
         return None
@@ -1118,7 +1105,7 @@ async def test_receive_direct_signal_cli_missing(client, monkeypatch):
          patch("signal_mcp.client.asyncio.sleep", fake_sleep):
         with pytest.raises(SignalCliNotFoundError, match="signal-cli not found on PATH"):
             await client.receive_direct(timeout=1)
-    assert not client_mod.RECEIVE_LOCK_FILE.exists()
+    assert not config_mod.account_lock_held()
 
 
 # ── _ensure_contact_cache: only SignalError is swallowed ────────────────────
@@ -1197,9 +1184,7 @@ async def test_receive_direct_parses_stdout_skips_junk_and_does_not_store_receip
         _json.dumps({"envelope": {"source": "+14444444444", "timestamp": 1700000000002,
                                   "receiptMessage": {"type": "DELIVERY", "timestamps": [1]}}}),
     ]
-    proc_mock = MagicMock()
-    proc_mock.communicate = AsyncMock(return_value=("\n".join(lines).encode(), b""))
-    proc_mock.returncode = 0
+    proc_mock = FakeReceiveProc(stdout="\n".join(lines).encode())
 
     async def fake_sleep(*_a, **_kw):
         return None
@@ -1227,7 +1212,7 @@ async def test_process_scheduled_messages_routes_sends_and_records_outcomes(clie
     future_id = _store_mod.add_scheduled_message("later", datetime.now() + timedelta(days=1),
                                                  recipient="+15555555555")
 
-    monkeypatch.setattr(client, "ensure_daemon", AsyncMock())
+    monkeypatch.setattr(client, "_daemon_alive", AsyncMock(return_value=True))
 
     async def fake_send(recipient, message):
         if recipient == "+16666666666":

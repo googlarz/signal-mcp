@@ -25,6 +25,7 @@ def client(monkeypatch, tmp_path):
         store._thread_local.conn.close()
         store._thread_local.conn = None
     monkeypatch.setattr(config_mod, "RECEIVE_LOCK_FILE", tmp_path / "receive.lock")
+    monkeypatch.setattr(config_mod, "ACCOUNT_LOCK_FILE", tmp_path / "receive.lock")
     monkeypatch.setattr(desktop_mod, "DESKTOP_IMPORT_LOCK_FILE", tmp_path / "import.lock")
     monkeypatch.setattr(server, "is_service_installed", lambda: True)
     monkeypatch.setattr(server, "_watch_pids", lambda: [])
@@ -63,12 +64,10 @@ async def test_status_works_with_daemon_down_and_empty_store():
 
 
 async def test_status_reports_live_state(monkeypatch, client, tmp_path):
-    import os
     client._daemon_alive = AsyncMock(return_value=True)
     monkeypatch.setattr(server, "_watch_pids", lambda: [4242])
     monkeypatch.setattr(server, "_CONFIRM_SENDS", True)
     monkeypatch.setattr(server, "_READONLY", True)
-    (tmp_path / "receive.lock").write_text(str(os.getpid()))
     (tmp_path / "import.lock").write_text("999999999")  # stale
     newest = datetime(2026, 1, 2, 3, 4, 5)
     _store_message(datetime(2025, 1, 1))
@@ -78,7 +77,8 @@ async def test_status_reports_live_state(monkeypatch, client, tmp_path):
     monkeypatch.setattr(store, "list_scheduled_messages", lambda include_done=False: [
         {"id": 1, "status": "pending"}, {"id": claimed, "status": "sending"},
     ])
-    data = await _status()
+    with config_mod.account_lock(0):
+        data = await _status()
     assert data["daemon_reachable"] is True
     assert data["watch_service"]["running"] is True and data["watch_service"]["pids"] == [4242]
     assert data["watch_service"]["receive_lock_held"] is True

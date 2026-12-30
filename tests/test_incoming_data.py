@@ -8,7 +8,7 @@ import json
 import sqlite3
 import time
 from datetime import datetime
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
@@ -19,6 +19,7 @@ import signal_mcp.store as _store_mod
 from signal_mcp.client import SignalClient, _resolve_mentions
 from signal_mcp.config import DAEMON_URL
 from signal_mcp.models import Message
+from tests.conftest import FakeReceiveProc
 from tests.conftest import call_tool
 
 OWN = "+10000000000"
@@ -258,10 +259,8 @@ async def test_sync_remote_delete_flags_own_message(client):
 async def test_receive_direct_applies_remote_delete(client, monkeypatch):
     _stored("t3", ALICE, TS - 1)
     monkeypatch.setattr(client, "stop_daemon", AsyncMock(return_value=True))
-    proc = MagicMock()
     line = json.dumps(envelope({"remoteDelete": {"timestamp": TS - 1}})).encode()
-    proc.communicate = AsyncMock(return_value=(line + b"\n", b""))
-    proc.returncode = 0
+    proc = FakeReceiveProc(stdout=line + b"\n")
 
     async def fake_sleep(*_a, **_kw):
         return None
@@ -308,7 +307,7 @@ def test_extras_round_trip_single_and_batch():
     ts = datetime(2024, 1, 1)
     _store_mod.save_message(Message(id="a", sender=ALICE, body="￼ hi", timestamp=ts,
                                     extras=EXTRAS))
-    _store_mod.save_messages_batch([Message(id="b", sender=ALICE, body="plain", timestamp=ts,
+    _store_mod.save_messages_batch([Message(id="b", sender=ALICE, body="plain", timestamp=ts.replace(second=1),
                                             extras={"sticker": {"pack_id": "p"}})])
     got = {m.id: m.extras for m in _store_mod.get_conversation(ALICE)}
     assert got == {"a": EXTRAS, "b": {"sticker": {"pack_id": "p"}}}

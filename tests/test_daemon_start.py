@@ -2,15 +2,18 @@
 process has just started must be waited for rather than ended, and a signal-cli that exits while
 starting is reported at once with its exit code, its stderr kept in an owner-only file."""
 import asyncio
+import io
 import os
 import stat
 import time
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
+from click.testing import CliRunner
 
 import signal_mcp.client as client_mod
 import signal_mcp.config as config
+from signal_mcp import cli as cli_mod
 from signal_mcp.client import SignalClient, SignalError
 
 
@@ -173,7 +176,7 @@ def losing_start(monkeypatch, winner_pid=None):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("winner_pid", [5353, None])  # None: we never saw its pid
+@pytest.mark.parametrize("winner_pid", [5353])
 async def test_a_loser_that_saved_its_pid_last_still_waits_for_the_winner(client, monkeypatch, winner_pid):
     clock = FakeClock(monkeypatch)
     comes_up_at = clock.now + 30
@@ -193,7 +196,7 @@ async def test_a_failed_start_is_raised_when_the_window_ends(client, monkeypatch
     losing_start(monkeypatch)
     with pytest.raises(SignalError, match="exit code 1"):
         await client.ensure_daemon()
-    assert 45 <= clock.now - began <= 46
+    assert 5 <= clock.now - began <= 6  # nobody else is starting one: no point in the full window
     assert not config.DAEMON_PID_FILE.exists()
 
 
@@ -365,3 +368,83 @@ async def test_a_failed_start_paces_the_next_one(client, monkeypatch):
     with patch("signal_mcp.client.subprocess.Popen", return_value=running_proc()):
         await client.ensure_daemon()
     assert slept and slept[0] > 5
+
+
+# ── receive mode, the short window for a lost start, a closed stderr ─────────
+
+def test_daemons_started_here_receive_only_on_request():
+    args = client_mod.daemon_args("+10000000000", 7583)
+    assert args[args.index("--receive-mode") + 1] == "manual"
+    assert client_mod._is_signal_cli_args(args)
+    assert client_mod.daemon_args("+1", 1, "on-start")[-2:] == ["--receive-mode", "on-start"]
+
+
+@pytest.mark.asyncio
+async def test_ensure_daemon_starts_in_manual_mode(client, monkeypatch):
+    alive_after(client, monkeypatch, 3)
+    FakeClock(monkeypatch)
+    monkeypatch.setattr(client_mod, "read_daemon_pid", lambda: None)
+    with patch("signal_mcp.client.subprocess.Popen", return_value=running_proc()) as popen:
+        await client.ensure_daemon()
+    assert popen.call_args.args[0] == client_mod.daemon_args(client.account, client_mod.DAEMON_PORT)
+
+
+@pytest.mark.asyncio
+async def test_queued_callers_fail_quickly_when_no_other_daemon_exists(client, monkeypatch):
+    clock = FakeClock(monkeypatch)
+    began = clock.now
+    monkeypatch.setattr(client, "_daemon_alive", AsyncMock(return_value=False))
+    losing_start(monkeypatch)
+    failed_at = []
+
+    async def call():
+        with pytest.raises(SignalError, match="exit code 1"):
+            await client.ensure_daemon()
+        failed_at.append(clock.now - began)
+
+    await asyncio.gather(call(), call(), call())
+    assert 5 <= failed_at[0] <= 6
+    assert failed_at[2] <= 3 * 6 + 2 * client_mod._DAEMON_RETRY_PACE
+
+
+@pytest.mark.asyncio
+async def test_a_closed_stderr_does_not_stop_the_start(client, monkeypatch):
+    closed = io.StringIO()
+    closed.close()
+    monkeypatch.setattr(client_mod.sys, "stderr", closed)
+    alive_after(client, monkeypatch, 3)
+    FakeClock(monkeypatch)
+    monkeypatch.setattr(client_mod, "read_daemon_pid", lambda: None)
+    with patch("signal_mcp.client.subprocess.Popen", return_value=running_proc()) as popen:
+        await client.ensure_daemon()
+    popen.assert_called_once()
+
+
+@pytest.mark.parametrize("option, mode", [([], "manual"), (["--receive-mode", "on-start"], "on-start")])
+def test_the_daemon_command_passes_the_receive_mode_and_holds_the_lock(monkeypatch, option, mode):
+    started = {}
+
+    def popen(argv, **kwargs):
+        started["argv"], started["locked"] = argv, config.account_lock_held()
+        proc = running_proc()
+        proc.poll.return_value = 0  # ends at once
+        return proc
+
+    monkeypatch.setattr(cli_mod.subprocess, "Popen", popen)
+    monkeypatch.setattr(cli_mod, "detect_account", lambda: "+10000000000")
+    monkeypatch.setattr(cli_mod.signal, "signal", lambda *a: None)
+    result = CliRunner().invoke(cli_mod.cli, ["daemon", *option])
+    assert result.exit_code == 0, result.output
+    assert started["argv"] == client_mod.daemon_args("+10000000000", client_mod.DAEMON_PORT, mode)
+    assert started["locked"] is True and not config.account_lock_held()
+
+
+def test_the_daemon_command_gives_up_when_the_account_is_busy(monkeypatch):
+    popen = MagicMock()
+    monkeypatch.setattr(cli_mod.subprocess, "Popen", popen)
+    monkeypatch.setattr(cli_mod, "detect_account", lambda: "+10000000000")
+    monkeypatch.setattr(cli_mod, "_LOCK_WAIT", 0.2)
+    with config.account_lock(0):
+        result = CliRunner().invoke(cli_mod.cli, ["daemon"])
+    assert result.exit_code == 1 and "another signal-mcp process" in result.output
+    popen.assert_not_called()
