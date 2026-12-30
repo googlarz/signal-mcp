@@ -32,10 +32,49 @@ SEND_ROOTS = (
 )
 
 
+_ENV_ON = ("1", "true", "yes", "on", "y", "enabled", "enable")
+_ENV_OFF = ("", "0", "false", "no", "off", "n", "disabled", "disable")
+
+
+def env_flag(name: str, default: bool = False) -> bool:
+    """The environment variable *name* as a switch; ValueError on a spelling that is neither
+    on nor off, so each caller decides which way is safe."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    value = raw.strip().lower()
+    if value in _ENV_ON:
+        return True
+    if value in _ENV_OFF:
+        return False
+    raise ValueError(f"{name}={raw!r} is not a recognised on/off value (use 1 or 0).")
+
+
+# Private copies of approved files, one folder per send: STAGING_DIR/<dir>/<file>.
+STAGING_DIR = Path.home() / ".local" / "share" / "signal-mcp" / "staging"
+
+
+def ensure_staging_dir() -> Path:
+    STAGING_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    STAGING_DIR.chmod(0o700)
+    return STAGING_DIR
+
+
+def _is_staged_file(resolved: Path) -> bool:
+    staging = STAGING_DIR.resolve()
+    if not resolved.is_relative_to(staging):
+        return False
+    parts = resolved.relative_to(staging).parts
+    return len(parts) == 2 and not any(p.startswith(".") for p in parts) and resolved.is_file()
+
+
 def validate_send_path(path: str) -> Path:
     """Resolve *path* and raise ValueError unless it's inside an allowed
-    root and has no hidden (dot-prefixed) component -- see SEND_ROOTS above."""
+    root and has no hidden (dot-prefixed) component -- see SEND_ROOTS above.
+    A staged file (see STAGING_DIR) is accepted too."""
     resolved = Path(path).expanduser().resolve()
+    if _is_staged_file(resolved):
+        return resolved
     if any(part.startswith(".") for part in resolved.parts):
         raise ValueError(f"'{path}' is inside a hidden folder or is a hidden file, which isn't allowed.")
     if not any(resolved.is_relative_to(root.resolve()) for root in SEND_ROOTS):

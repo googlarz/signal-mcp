@@ -20,6 +20,7 @@ from .config import (
     check_signal_cli_version,
     clear_daemon_pid,
     detect_account,
+    env_flag,
     get_account_data_dir,
     is_service_installed,
     save_daemon_pid,
@@ -34,9 +35,12 @@ def run(coro):
 _WATCH_SCHEDULE_INTERVAL = 60.0  # seconds between scheduled-message checks in watch mode
 
 
-def _env_on(name: str) -> bool:
-    # same truthy values as the MCP server's SIGNAL_MCP_CONFIRM_SENDS
-    return os.environ.get(name, "").lower() in ("1", "true", "yes")
+def _flag_or(name: str, if_unknown: bool) -> bool:
+    try:
+        return env_flag(name)
+    except ValueError as e:
+        click.echo(f"Warning: {e} Treating it as {'on' if if_unknown else 'off'}.", err=True)
+        return if_unknown
 
 
 class _WatchScheduler:
@@ -45,6 +49,7 @@ class _WatchScheduler:
     def __init__(self, client: SignalClient, quiet: bool):
         self._client = client
         self._quiet = quiet
+        self._confirm_sends = _flag_or("SIGNAL_MCP_CONFIRM_SENDS", if_unknown=True)
         self._next_run = 0.0
         self._notice: str | None = None  # last "not sending" reason, so it isn't logged every minute
 
@@ -73,7 +78,7 @@ class _WatchScheduler:
         if not await asyncio.to_thread(_store.get_pending_scheduled):
             self._notice = None
             return
-        if _env_on("SIGNAL_MCP_CONFIRM_SENDS"):
+        if self._confirm_sends:
             self._hold("SIGNAL_MCP_CONFIRM_SENDS is on: due scheduled messages are not sent automatically")
             return
         # Never start a daemon from here, and don't claim jobs that could only fail.
@@ -203,7 +208,7 @@ def receive(watch: bool, timeout: int, interval: int, as_json: bool, webhook_url
 
     if send_scheduled and not watch:
         raise click.UsageError("--send-scheduled requires --watch")
-    send_scheduled = send_scheduled or _env_on("SIGNAL_MCP_SEND_SCHEDULED")
+    send_scheduled = send_scheduled or _flag_or("SIGNAL_MCP_SEND_SCHEDULED", if_unknown=False)
 
     # Resolve webhook URL: flag > env/config
     effective_webhook = webhook_url or get_webhook_url()

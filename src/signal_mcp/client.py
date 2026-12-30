@@ -70,6 +70,18 @@ class PartialDeliveryError(SignalError):
         self.result = result
 
 
+class DaemonUnreachableError(SignalError):
+    """No connection to the signal-cli daemon could be made."""
+
+
+class DaemonAutoReceiveError(SignalError):
+    """The daemon receives on its own (--receive-mode on-start), so it can't be polled."""
+
+
+class ReceiveBusyError(SignalError):
+    """Another process holds the account lock."""
+
+
 _rpc_id = itertools.count(1)
 
 # E.164 phone number validation
@@ -492,6 +504,8 @@ class _RateLimiter:
 
 # Module-level contact name cache: number → display_name
 _contact_cache: dict[str, str] = {}
+# The cached names that the owner set (nickname or contact name), not the other party.
+_owner_set_names: dict[str, str] = {}
 _contact_cache_loaded: bool = False
 _contact_cache_at: float = 0.0
 _CACHE_TTL: float = 300.0  # refresh every 5 minutes
@@ -1505,6 +1519,12 @@ class SignalClient:
             return True
         return False
 
+    async def receive(
+        self, timeout: int = 5, max_messages: int | None = None, wait_for_lock: float = 0.0, **ignore_flags
+    ) -> list[Message]:
+        """Receive through the daemon or directly; returns newly stored messages plus receipts."""
+        raise NotImplementedError
+
     async def receive_direct(
         self,
         timeout: int = 5,
@@ -1705,10 +1725,16 @@ class SignalClient:
         try:
             contacts = await self.list_contacts()
             for c in contacts:
-                if c.number:
-                    _contact_cache[c.number] = c.display_name
-                if c.uuid:
-                    _contact_cache[c.uuid] = c.display_name
+                # given/family names may be the other party's profile, so they don't count
+                owner_set = c.display_name in ((c.nick_name or "").strip(), (c.name or "").strip())
+                for key in (c.number, c.uuid):
+                    if not key:
+                        continue
+                    _contact_cache[key] = c.display_name
+                    if owner_set:
+                        _owner_set_names[key] = c.display_name
+                    else:
+                        _owner_set_names.pop(key, None)
             # Signal Desktop (via import_desktop/sync_desktop) often knows more
             # people by name than have been pushed into signal-cli's own contact
             # list. Fill gaps only — signal-cli's own name (or a manual
@@ -1758,6 +1784,14 @@ class SignalClient:
     def resolve_name(self, number: str) -> str:
         """Return display name for a number, or the number itself if unknown."""
         return _contact_cache.get(number, number)
+
+    def name_source(self, ident: str) -> str | None:
+        """Where the cached name of *ident* comes from: "contact" if the owner set it, "profile"
+        if it may be self-chosen (also any Signal Desktop name), None if there is no name."""
+        name = _contact_cache.get(ident)
+        if not name or name == ident:
+            return None
+        return "contact" if _owner_set_names.get(ident) == name else "profile"
 
     def resolve_group_name(self, group_id: str) -> str:
         """Return group name for a group_id, or the group_id itself if unknown."""
@@ -1972,7 +2006,8 @@ class SignalClient:
     # ── History & Search ──────────────────────────────────────────────────────
 
     async def get_conversation(
-        self, recipient: str, limit: int = 50, offset: int = 0, since: datetime | None = None
+        self, recipient: str, limit: int = 50, offset: int = 0, since: datetime | None = None,
+        mark_read: bool = True,
     ) -> list[Message]:
         messages = await asyncio.to_thread(
             _store.get_conversation, recipient, limit=limit, offset=offset, since=since,
@@ -1980,7 +2015,7 @@ class SignalClient:
         )
         # Auto-mark received messages as read (like every Signal client does)
         unread_ids = [m.id for m in messages if not m.is_read and m.sender != self.account]
-        if unread_ids:
+        if mark_read and unread_ids:
             await asyncio.to_thread(_store.mark_as_read, unread_ids)
             for m in messages:
                 if m.id in unread_ids:
