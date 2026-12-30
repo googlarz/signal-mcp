@@ -5,6 +5,7 @@ import contextlib
 import json
 import sqlite3
 import threading
+import time
 from unittest.mock import AsyncMock, MagicMock
 
 import anyio
@@ -290,6 +291,17 @@ def test_deleting_messages_removes_a_half_written_replacement_too(client):
     part.write_text("secret")
     store.clear_store()
     assert not part.exists()
+
+
+@pytest.mark.parametrize("delete", [lambda: store.delete_conversation_messages(ALICE, OWN),
+                                    lambda: store.prune_old_messages(days=30)], ids=["conversation", "prune"])
+def test_a_delete_that_removes_rows_drops_only_the_set_aside_envelopes_it_covers(client, delete):
+    client._handle_envelope(envelope(500, "stored"))
+    recent = envelope(int(time.time() * 1000), "other")
+    recent["envelope"]["source"] = "+15550000002"
+    set_aside(json.dumps(envelope(1000, "covered")), json.dumps(recent))
+    assert delete() == 1
+    assert config.FAILED_ENVELOPES_FILE.read_text() == json.dumps(recent) + "\n"
 
 
 async def test_the_lock_is_kept_until_a_cancelled_replay_has_ended(client, monkeypatch):

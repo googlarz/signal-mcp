@@ -267,9 +267,9 @@ def _backup_path() -> Path:
     return DB_PATH.with_name(DB_PATH.name + ".pre-1.45.bak")
 
 
-def _after_user_delete(conn: sqlite3.Connection) -> None:
+def _after_user_delete(conn: sqlite3.Connection, covered=None) -> None:
     """Call inside the deleting transaction: what the user removed must not survive or come back."""
-    _remove_side_copies()
+    _remove_side_copies(covered)
     # Signal Desktop still has the messages; its sync must not import them again (see sync_from_desktop)
     conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('desktop_deleted_at', ?)",
                  (str(int(time.time() * 1000)),))
@@ -338,7 +338,7 @@ def _older_than(line: bytes, cutoff_ms: int) -> bool:
 
 
 def _drop_set_aside(covered) -> None:
-    """Remove the set-aside envelopes a delete covers, when it has no stored message to remove."""
+    """Remove the set-aside envelopes a delete covers."""
     path = _config.FAILED_ENVELOPES_FILE
     if not path.exists():
         return
@@ -348,13 +348,18 @@ def _drop_set_aside(covered) -> None:
         rewrite_failed_envelopes(kept)
 
 
-def _remove_side_copies() -> None:
+def _remove_side_copies(covered=None) -> None:
     """Message text kept outside the database must not outlive what the user deletes: the copy
-    made before the merge, and the envelopes that could not be processed."""
+    made before the merge, and the envelopes that could not be processed (of these only the
+    *covered* ones, if given)."""
     path = _backup_path()
     failed = _config.FAILED_ENVELOPES_FILE
-    for file in (path, path.with_name(path.name + ".tmp"), failed, *failed.parent.glob(failed.name + ".*.tmp")):
+    for file in (path, path.with_name(path.name + ".tmp"), *failed.parent.glob(failed.name + ".*.tmp")):
         file.unlink(missing_ok=True)
+    if covered:
+        _drop_set_aside(covered)
+    else:
+        failed.unlink(missing_ok=True)
 
 
 def _write_backup(path: Path) -> None:
@@ -933,10 +938,13 @@ def delete_conversation_messages(recipient: str, own_number: str = "") -> int:
     with failed_envelopes_lock(), _db(immediate=True) as conn:
         _forget_aliases(conn, recipient)
         count = conn.execute(f"SELECT COUNT(*) FROM messages WHERE {_where}", params).fetchone()[0]
+        def covered(line: bytes) -> bool:
+            return _in_conversation(line, recipient, own_number)
+
         if count == 0:
-            _drop_set_aside(lambda line: _in_conversation(line, recipient, own_number))
+            _drop_set_aside(covered)
             return 0
-        _after_user_delete(conn)
+        _after_user_delete(conn, covered)
         conn.execute(
             f"DELETE FROM attachments WHERE message_id IN (SELECT id FROM messages WHERE {_where})",
             params,
@@ -1044,10 +1052,13 @@ def prune_old_messages(days: int = 180) -> int:
         count = conn.execute(
             "SELECT COUNT(*) FROM messages WHERE timestamp < ?", (cutoff_ms,)
         ).fetchone()[0]
+        def covered(line: bytes) -> bool:
+            return _older_than(line, cutoff_ms)
+
         if count == 0:
-            _drop_set_aside(lambda line: _older_than(line, cutoff_ms))
+            _drop_set_aside(covered)
             return 0
-        _after_user_delete(conn)
+        _after_user_delete(conn, covered)
         conn.execute(
             "DELETE FROM attachments WHERE message_id IN (SELECT id FROM messages WHERE timestamp < ?)",
             (cutoff_ms,),
