@@ -20,6 +20,22 @@ _thread_local = threading.local()  # per-thread connection cache
 _init_lock = threading.Lock()  # a new database must be set up by one thread at a time
 
 
+_BUSY_ATTEMPTS = 40
+_BUSY_PAUSE = 0.05
+
+
+def _retry_busy(action):
+    """Run *action*, again (a bounded number of times) while another process holds the database."""
+    for attempt in range(_BUSY_ATTEMPTS):
+        try:
+            return action()
+        except sqlite3.OperationalError as e:
+            busy = "locked" in str(e) or "busy" in str(e)
+            if not busy or attempt == _BUSY_ATTEMPTS - 1:
+                raise
+            time.sleep(_BUSY_PAUSE)
+
+
 def _connect() -> sqlite3.Connection:
     """Return the cached per-thread connection, creating it if needed."""
     conn = getattr(_thread_local, "conn", None)
@@ -28,7 +44,9 @@ def _connect() -> sqlite3.Connection:
     DB_PATH.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=5000")  # first: every statement below may have to wait
+    # Switching a new database to WAL reports "locked" at once instead of waiting.
+    _retry_busy(lambda: conn.execute("PRAGMA journal_mode=WAL"))
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA cache_size=-16000")   # 16 MB page cache
     conn.execute("PRAGMA temp_store=memory")
@@ -43,12 +61,19 @@ def _connect() -> sqlite3.Connection:
 
 
 @contextmanager
-def _db():
+def _db(immediate: bool = False):
+    """A transaction on this thread's connection.
+
+    immediate: take the write lock before the first read, for anything that reads and then
+    writes what it read -- otherwise two processes can both act on the old value.
+    """
     conn = _connect()
     try:
+        if immediate:
+            conn.execute("BEGIN IMMEDIATE")
         yield conn
         conn.commit()
-    except Exception:
+    except BaseException:  # an open transaction would poison the cached connection
         conn.rollback()
         raise
     # Connection is kept open for reuse — not closed here
@@ -61,109 +86,131 @@ def init_db() -> None:
         _create_schema()
 
 
+_SCHEMA = """
+    CREATE TABLE IF NOT EXISTS messages (
+        id          TEXT PRIMARY KEY,
+        sender      TEXT NOT NULL,
+        recipient   TEXT,
+        body        TEXT NOT NULL DEFAULT '',
+        timestamp   INTEGER NOT NULL,
+        group_id    TEXT,
+        quote_id    TEXT,
+        is_read     INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS attachments (
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        message_id   TEXT NOT NULL REFERENCES messages(id),
+        content_type TEXT NOT NULL,
+        filename     TEXT NOT NULL,
+        local_path   TEXT,
+        size         INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_attachments_message ON attachments(message_id);
+    CREATE INDEX IF NOT EXISTS idx_messages_sender    ON messages(sender);
+    CREATE INDEX IF NOT EXISTS idx_messages_group     ON messages(group_id);
+    CREATE INDEX IF NOT EXISTS idx_messages_timestamp ON messages(timestamp);
+    CREATE INDEX IF NOT EXISTS idx_messages_sender_ts    ON messages(sender, timestamp);
+    CREATE INDEX IF NOT EXISTS idx_messages_group_ts     ON messages(group_id, timestamp);
+    CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+        id UNINDEXED,
+        body,
+        sender,
+        content=messages,
+        content_rowid=rowid
+    );
+    CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+        INSERT INTO messages_fts(rowid, id, body, sender)
+        VALUES (new.rowid, new.id, new.body, new.sender);
+    END;
+    CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+        INSERT INTO messages_fts(messages_fts, rowid, id, body, sender)
+        VALUES ('delete', old.rowid, old.id, old.body, old.sender);
+    END;
+    CREATE TABLE IF NOT EXISTS conversations (
+        id   TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        type TEXT NOT NULL DEFAULT 'direct'
+    );
+    CREATE TABLE IF NOT EXISTS meta (
+        key   TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS scheduled_messages (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        recipient   TEXT,
+        group_id    TEXT,
+        message     TEXT NOT NULL,
+        send_at     TEXT NOT NULL,
+        created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now')),
+        status      TEXT NOT NULL DEFAULT 'pending',
+        error       TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_scheduled_status ON scheduled_messages(status, send_at);
+    -- signal-cli's sendPollVote requires a "vote-count" that must increase by 1
+    -- each time this account votes on a given poll (identified by the poll
+    -- message's author+timestamp, not a separate poll ID — signal-cli has none).
+    CREATE TABLE IF NOT EXISTS poll_votes (
+        poll_author    TEXT NOT NULL,
+        poll_timestamp INTEGER NOT NULL,
+        vote_count     INTEGER NOT NULL,
+        PRIMARY KEY (poll_author, poll_timestamp)
+    );
+"""
+
+
+def _statements(script: str):
+    """Split a script, because executescript() would commit the surrounding transaction."""
+    statement = ""
+    for line in script.splitlines(keepends=True):
+        statement += line
+        if sqlite3.complete_statement(statement):
+            yield statement
+            statement = ""
+
+
+def _write_schema(conn: sqlite3.Connection) -> None:
+    for statement in _statements(_SCHEMA):
+        conn.execute(statement)
+    # Migrate: add recipient column if upgrading from pre-1.1 schema
+    try:
+        conn.execute("ALTER TABLE messages ADD COLUMN recipient TEXT")
+    except sqlite3.OperationalError:
+        pass  # column already exists
+    # Migrate: optional incoming-message data (mentions, previews, polls, ...) as JSON
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(messages)")}
+    if "extras" not in cols:
+        conn.execute("ALTER TABLE messages ADD COLUMN extras TEXT")
+    # Migrate: when a scheduled message was claimed for sending (epoch seconds)
+    sched_cols = {r["name"] for r in conn.execute("PRAGMA table_info(scheduled_messages)")}
+    if "claimed_at" not in sched_cols:
+        try:
+            conn.execute("ALTER TABLE scheduled_messages ADD COLUMN claimed_at INTEGER")
+        except sqlite3.OperationalError as e:
+            if "duplicate column" not in str(e):
+                raise  # otherwise another process added it first
+    # Indexes on recipient must be created after migration (column may have just been added)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_messages_recipient ON messages(recipient)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_messages_recipient_ts ON messages(recipient, timestamp)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_messages_unread "
+        "ON messages(is_read, sender, timestamp) WHERE is_read = 0"
+    )
+
+
 def _create_schema() -> None:
     db_key = str(DB_PATH)
     if db_key in _initialized_paths:
         return
-    with _db() as conn:
-        conn.executescript("""
-            CREATE TABLE IF NOT EXISTS messages (
-                id          TEXT PRIMARY KEY,
-                sender      TEXT NOT NULL,
-                recipient   TEXT,
-                body        TEXT NOT NULL DEFAULT '',
-                timestamp   INTEGER NOT NULL,
-                group_id    TEXT,
-                quote_id    TEXT,
-                is_read     INTEGER NOT NULL DEFAULT 0
-            );
-            CREATE TABLE IF NOT EXISTS attachments (
-                id           INTEGER PRIMARY KEY AUTOINCREMENT,
-                message_id   TEXT NOT NULL REFERENCES messages(id),
-                content_type TEXT NOT NULL,
-                filename     TEXT NOT NULL,
-                local_path   TEXT,
-                size         INTEGER
-            );
-            CREATE INDEX IF NOT EXISTS idx_attachments_message ON attachments(message_id);
-            CREATE INDEX IF NOT EXISTS idx_messages_sender    ON messages(sender);
-            CREATE INDEX IF NOT EXISTS idx_messages_group     ON messages(group_id);
-            CREATE INDEX IF NOT EXISTS idx_messages_timestamp ON messages(timestamp);
-            CREATE INDEX IF NOT EXISTS idx_messages_sender_ts    ON messages(sender, timestamp);
-            CREATE INDEX IF NOT EXISTS idx_messages_group_ts     ON messages(group_id, timestamp);
-            CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
-                id UNINDEXED,
-                body,
-                sender,
-                content=messages,
-                content_rowid=rowid
-            );
-            CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
-                INSERT INTO messages_fts(rowid, id, body, sender)
-                VALUES (new.rowid, new.id, new.body, new.sender);
-            END;
-            CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
-                INSERT INTO messages_fts(messages_fts, rowid, id, body, sender)
-                VALUES ('delete', old.rowid, old.id, old.body, old.sender);
-            END;
-            CREATE TABLE IF NOT EXISTS conversations (
-                id   TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                type TEXT NOT NULL DEFAULT 'direct'
-            );
-            CREATE TABLE IF NOT EXISTS meta (
-                key   TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS scheduled_messages (
-                id          INTEGER PRIMARY KEY AUTOINCREMENT,
-                recipient   TEXT,
-                group_id    TEXT,
-                message     TEXT NOT NULL,
-                send_at     TEXT NOT NULL,
-                created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now')),
-                status      TEXT NOT NULL DEFAULT 'pending',
-                error       TEXT
-            );
-            CREATE INDEX IF NOT EXISTS idx_scheduled_status ON scheduled_messages(status, send_at);
-            -- signal-cli's sendPollVote requires a "vote-count" that must increase by 1
-            -- each time this account votes on a given poll (identified by the poll
-            -- message's author+timestamp, not a separate poll ID — signal-cli has none).
-            CREATE TABLE IF NOT EXISTS poll_votes (
-                poll_author    TEXT NOT NULL,
-                poll_timestamp INTEGER NOT NULL,
-                vote_count     INTEGER NOT NULL,
-                PRIMARY KEY (poll_author, poll_timestamp)
-            );
-        """)
-        # Migrate: add recipient column if upgrading from pre-1.1 schema
-        try:
-            conn.execute("ALTER TABLE messages ADD COLUMN recipient TEXT")
-        except sqlite3.OperationalError:
-            pass  # column already exists
-        # Migrate: optional incoming-message data (mentions, previews, polls, ...) as JSON
-        cols = {r["name"] for r in conn.execute("PRAGMA table_info(messages)")}
-        if "extras" not in cols:
-            conn.execute("ALTER TABLE messages ADD COLUMN extras TEXT")
-        # Migrate: when a scheduled message was claimed for sending (epoch seconds)
-        sched_cols = {r["name"] for r in conn.execute("PRAGMA table_info(scheduled_messages)")}
-        if "claimed_at" not in sched_cols:
-            try:
-                conn.execute("ALTER TABLE scheduled_messages ADD COLUMN claimed_at INTEGER")
-            except sqlite3.OperationalError as e:
-                if "duplicate column" not in str(e):
-                    raise  # otherwise another process added it first
-        # Indexes on recipient must be created after migration (column may have just been added)
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_messages_recipient ON messages(recipient)"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_messages_recipient_ts ON messages(recipient, timestamp)"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_messages_unread "
-            "ON messages(is_read, sender, timestamp) WHERE is_read = 0"
-        )
+
+    def setup():
+        with _db(immediate=True) as conn:
+            _write_schema(conn)
+
+    _retry_busy(setup)
     _initialized_paths.add(db_key)
 
 
@@ -174,7 +221,7 @@ def _extras_json(msg: Message) -> str | None:
 def save_message(msg: Message) -> bool:
     """Save a message. Returns True if new, False if already stored (duplicate id)."""
     init_db()
-    with _db() as conn:
+    with _db(immediate=True) as conn:
         # Outgoing messages are always read; incoming start as unread
         is_read = 1 if msg.recipient is not None else int(msg.is_read)
         cur = conn.execute(
@@ -211,7 +258,7 @@ def save_messages_batch(messages: list[Message]) -> tuple[int, int]:
     init_db()
     imported = 0
     skipped = 0
-    with _db() as conn:
+    with _db(immediate=True) as conn:
         for msg in messages:
             is_read = 1 if msg.recipient is not None else int(msg.is_read)
             cur = conn.execute(
@@ -366,7 +413,7 @@ def update_message_body(target_timestamp_ms: int, new_body: str, sender: str | N
     accidental collision when two messages have the same millisecond timestamp.
     """
     init_db()
-    with _db() as conn:
+    with _db(immediate=True) as conn:
         if sender:
             row = conn.execute(
                 "SELECT rowid, id, sender, body FROM messages WHERE timestamp = ? AND sender = ?",
@@ -406,7 +453,7 @@ def mark_deleted(target_timestamp_ms: int | None, senders: list, flag: dict) -> 
     if not target_timestamp_ms or not senders:
         return False
     init_db()
-    with _db() as conn:
+    with _db(immediate=True) as conn:
         ph = ",".join("?" * len(senders))
         row = conn.execute(
             f"SELECT id, extras FROM messages WHERE timestamp = ? AND sender IN ({ph})",
@@ -532,7 +579,7 @@ def count_conversation(
 def clear_store() -> int:
     """Delete ALL locally stored messages and attachments. Returns count deleted."""
     init_db()
-    with _db() as conn:
+    with _db(immediate=True) as conn:
         count = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
         conn.execute("DELETE FROM attachments")
         conn.execute("DELETE FROM messages")
@@ -546,7 +593,7 @@ def delete_conversation_messages(recipient: str, own_number: str = "") -> int:
     init_db()
     _where, params = _conversation_where(recipient, own_number)
     params = tuple(params)
-    with _db() as conn:
+    with _db(immediate=True) as conn:
         count = conn.execute(f"SELECT COUNT(*) FROM messages WHERE {_where}", params).fetchone()[0]
         if count == 0:
             return 0
@@ -653,7 +700,7 @@ def prune_old_messages(days: int = 180) -> int:
         raise ValueError("days must be a positive integer")
     init_db()
     cutoff_ms = int((datetime.now().timestamp() - days * 86400) * 1000)
-    with _db() as conn:
+    with _db(immediate=True) as conn:
         count = conn.execute(
             "SELECT COUNT(*) FROM messages WHERE timestamp < ?", (cutoff_ms,)
         ).fetchone()[0]
@@ -896,7 +943,7 @@ def cancel_scheduled_message(row_id: int) -> bool:
 def get_and_increment_vote_count(poll_author: str, poll_timestamp: int) -> int:
     """Return the next vote-count for a poll (1 on first vote, +1 each re-vote)."""
     init_db()
-    with _db() as conn:
+    with _db(immediate=True) as conn:
         row = conn.execute(
             "SELECT vote_count FROM poll_votes WHERE poll_author = ? AND poll_timestamp = ?",
             (poll_author, poll_timestamp),
