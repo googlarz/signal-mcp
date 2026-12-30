@@ -11,6 +11,7 @@ import re
 import secrets
 import stat
 import subprocess
+import sys
 import unicodedata
 from datetime import datetime
 from pathlib import Path
@@ -64,13 +65,26 @@ _READ_ONLY_TOOLS = {
     "list_devices", "get_avatar", "receive_messages", "receive_direct", "status",
 }
 
-_READONLY = os.environ.get("SIGNAL_MCP_READONLY", "").lower() in ("1", "true", "yes")
+# Values of the on/off variables below that could not be read; serve() refuses to start on any.
+_FLAG_ERRORS: list[str] = []
+
+
+def _flag(name: str, safe: bool) -> bool:
+    """The environment switch *name*; *safe*, the restrictive side, for a value that says neither."""
+    try:
+        return _config.env_flag(name)
+    except ValueError as e:
+        _FLAG_ERRORS.append(str(e))
+        return safe
+
+
+_READONLY = _flag("SIGNAL_MCP_READONLY", True)
 
 # The tools that change who controls the account or where messages go. Hidden and rejected unless
 # SIGNAL_MCP_ADMIN_TOOLS=1; even then each call needs the human's approval. SIGNAL_MCP_NO_ADMIN_TOOLS=1
 # switches them off whatever the other says.
-_ADMIN_TOOLS_ENABLED = os.environ.get("SIGNAL_MCP_ADMIN_TOOLS", "").lower() in ("1", "true", "yes")
-_NO_ADMIN_TOOLS = os.environ.get("SIGNAL_MCP_NO_ADMIN_TOOLS", "").lower() in ("1", "true", "yes")
+_ADMIN_TOOLS_ENABLED = _flag("SIGNAL_MCP_ADMIN_TOOLS", False)
+_NO_ADMIN_TOOLS = _flag("SIGNAL_MCP_NO_ADMIN_TOOLS", True)
 _ADMIN_TOOLS = {
     "add_device", "remove_device", "start_change_number", "finish_change_number", "set_pin",
     "remove_pin", "trust_identity", "set_webhook",
@@ -100,7 +114,7 @@ def _admin_off() -> str | None:
 # SIGNAL_MCP_CONFIRM_SENDS=1: tools that deliver content to other people (messages, group and
 # profile text, a webhook, a public sticker pack) first ask the human outside the model: through MCP
 # elicitation, or, if the client lacks it, a native macOS dialog. Otherwise the call is refused.
-_CONFIRM_SENDS = os.environ.get("SIGNAL_MCP_CONFIRM_SENDS", "").lower() in ("1", "true", "yes")
+_CONFIRM_SENDS = _flag("SIGNAL_MCP_CONFIRM_SENDS", True)
 _CONFIRM_TOOLS = {
     "send_message", "send_group_message", "send_note_to_self", "send_story", "send_attachment",
     "send_group_attachment", "send_sticker", "send_group_sticker", "run_scheduled_messages",
@@ -3456,12 +3470,14 @@ async def _prewarm_caches(client) -> None:
     try:
         await client._ensure_caches()
     except Exception as exc:
-        import sys
         reason = f"{type(exc).__name__}: {exc}"
         print(f"[signal-mcp] WARNING: could not pre-load names: {reason}", file=sys.stderr)
 
 
 async def serve() -> None:  # pragma: no cover
+    if _FLAG_ERRORS:
+        print(f"[signal-mcp] ERROR: not starting. {' '.join(_FLAG_ERRORS)}", file=sys.stderr)
+        raise SystemExit(2)
     _store.init_db()
     try:
         check_signal_cli_version()
@@ -3473,7 +3489,6 @@ async def serve() -> None:  # pragma: no cover
         client._background_tasks.append(_t)
         # Watchdog is already started by prewarm() via _start_watchdog() (idempotent)
     except RuntimeError as exc:
-        import sys
         print(f"[signal-mcp] WARNING: {exc}", file=sys.stderr)
     async with stdio_server() as (read_stream, write_stream):
         await app.run(read_stream, write_stream, app.create_initialization_options())
