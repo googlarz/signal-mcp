@@ -111,8 +111,8 @@ def _admin_off() -> str | None:
         return "SIGNAL_MCP_ADMIN_TOOLS is not set to 1"
     return None
 
-# SIGNAL_MCP_CONFIRM_SENDS=1: tools that deliver content to other people (messages, group and
-# profile text, a webhook, a public sticker pack) first ask the human outside the model: through MCP
+# SIGNAL_MCP_CONFIRM_SENDS=1: tools that reach other people (messages, group and profile text,
+# reactions, receipts, votes, deletions, timers), a webhook or a public sticker pack first ask the human outside the model: through MCP
 # elicitation, or, if the client lacks it, a native macOS dialog. Otherwise the call is refused.
 _CONFIRM_SENDS = _flag("SIGNAL_MCP_CONFIRM_SENDS", True)
 _CONFIRM_TOOLS = {
@@ -120,6 +120,11 @@ _CONFIRM_TOOLS = {
     "send_group_attachment", "send_sticker", "send_group_sticker", "run_scheduled_messages",
     "edit_message", "create_poll", "schedule_message", "create_group", "update_group",
     "update_profile", "set_webhook", "upload_sticker_pack",
+    # a number or emoji chosen by the model reaches someone else through these too
+    "react_to_message", "send_read_receipt", "vote_poll", "set_expiration_timer", "terminate_poll",
+    "pin_message", "unpin_message", "delete_message", "delete_group_message", "admin_delete_message",
+    # renames a contact, and that name is shown in later approval questions
+    "update_contact",
 }
 
 # Approvals asked by returning InputRequiredResult (connections without a server-to-client request
@@ -2014,6 +2019,11 @@ _DEST_BY_TOOL = {
     "send_story": ("group_id",),
     "send_note_to_self": (),
     "update_group": ("group_id",),
+    "send_read_receipt": ("sender",),
+    "update_contact": ("number",),
+    "delete_message": ("recipient",),
+    "delete_group_message": ("group_id",),
+    "admin_delete_message": ("group_id",),
 }
 _CONTENT_KEYS = ("message", "path", "paths", "attachments", "pack_id", "question")
 _PREVIEW_LABELS = {
@@ -2077,16 +2087,27 @@ def _indented(value) -> str:
     return "\n    ".join(_visible(line) for line in str(value).splitlines())
 
 
+def _quoted(value: str) -> str:
+    """Text written by someone else, as one bounded line in quotes it cannot close."""
+    return '"' + _visible(" ".join(value.split())[:80]).replace('"', "'") + '"'
+
+
 def _named(ident) -> str:
-    """The raw number or group id, followed by its name when local data knows one."""
+    """The raw number or group id, followed by its name when local data knows one, and by where that
+    name comes from: other people choose their own profile names."""
     text = _indented(ident)
     try:
         client = get_client()
-        for name in (client.resolve_name(ident), client.resolve_group_name(ident),
-                     _store.get_conversation_names().get(ident)):
+        for name, source in (
+            (client.resolve_name(ident), None),
+            (client.resolve_group_name(ident), "group name"),
+            (_store.get_conversation_names().get(ident), "name from local history, may be self-chosen"),
+        ):
             if isinstance(name, str) and name.strip() and name != ident:
-                # profile names are chosen by other people: one line, bounded length
-                return f"{text} ({_indented(' '.join(name.split())[:80])})"
+                if source is None:
+                    source = ("your contact name" if client.name_source(ident) == "contact"
+                              else "profile name they chose")
+                return f"{text} ({source}: {_quoted(name)})"
     except Exception:  # a name is a convenience; the raw id is what gets approved
         pass
     return text
@@ -2251,6 +2272,102 @@ def _resets_session(name: str, arguments: dict) -> bool:
     return name == "send_message" and arguments.get("end_session") is True and arguments.get("message") == ""
 
 
+# The gated tools that carry no text of their own: what each does, shown in its preview.
+_ACTIONS = {
+    "react_to_message": "Sends a reaction that others in this conversation see.",
+    "send_read_receipt": "Tells the sender that you have read these messages.",
+    "vote_poll": "Casts your vote, visible to others in the conversation.",
+    "set_expiration_timer": "Changes the disappearing-message timer for everyone here (0 turns it off).",
+    "terminate_poll": "Ends the poll for everyone.",
+    "pin_message": "Pins the message for everyone here.",
+    "unpin_message": "Unpins the message for everyone here.",
+    "delete_message": "Deletes your message for the recipient too.",
+    "delete_group_message": "Deletes your message for the whole group.",
+    "admin_delete_message": "Deletes another member's message for the whole group.",
+    "update_contact": "Changes your own entry for this contact, including the name shown here later.",
+}
+_OWN_TARGET = {"delete_message", "delete_group_message"}  # the target is one of the user's own messages
+_MAX_TARGETS = 10
+_MAX_EXPIRATION_SECONDS = 2_419_200  # four weeks, the longest timer Signal offers
+
+
+def _stored_body(author: str, timestamp: int) -> str | None:
+    try:
+        return _store.get_message_body(timestamp, author)
+    except Exception:  # e.g. a number too large for the database: no such message
+        return None
+
+
+def _stored_poll(conversation: str, author: str, timestamp: int) -> dict | None:
+    """The stored poll *author* started at *timestamp* in *conversation*, or None."""
+    try:
+        since = datetime.fromtimestamp(timestamp / 1000)
+        for message in _store.get_messages_for_export(recipient=conversation, since=since):  # oldest first
+            at = round(message.timestamp.timestamp() * 1000)
+            if at > timestamp:
+                break
+            if at == timestamp and message.sender == author and "poll_create" in message.extras:
+                return message.extras["poll_create"]
+    except Exception:
+        return None
+    return None
+
+
+def _target_line(author: str, timestamp: int, conversation: str | None = None) -> str:
+    """Which message a call acts on, from the local store: author, time and how it starts."""
+    try:
+        when = datetime.fromtimestamp(timestamp / 1000).strftime("%Y-%m-%d %H:%M:%S")
+    except (OverflowError, ValueError, OSError):
+        when = "no real date"
+    body = _stored_body(author, timestamp)
+    if body is None:
+        shown = "not in the local store"
+    elif body.strip():
+        shown = _quoted(body)
+    elif conversation and (poll := _stored_poll(conversation, author, timestamp)):
+        shown = f"poll {_quoted(str(poll.get('question', '')))}"
+    else:
+        shown = "(no text)"
+    return f"Target message: from {_named(author)}, {when}: {shown}"
+
+
+def _target_lines(name: str, arguments: dict) -> list[str]:
+    if name == "send_read_receipt":
+        sender, stamps = arguments.get("sender"), arguments.get("timestamps") or []
+        lines = [_target_line(sender, stamp) for stamp in stamps[:_MAX_TARGETS]]
+        if len(stamps) > _MAX_TARGETS:
+            unknown = sum(_stored_body(sender, stamp) is None for stamp in stamps)
+            lines.append(f"... and {len(stamps) - _MAX_TARGETS} more; {unknown} of {len(stamps)} "
+                         "are not in the local store.")
+        return lines
+    if "target_timestamp" not in arguments:
+        return []
+    author = get_client().account if name in _OWN_TARGET else arguments.get("target_author")
+    conversation = arguments.get("group_id") or arguments.get("recipient")
+    return [_target_line(author, arguments["target_timestamp"], conversation)]
+
+
+def _impossible(name: str, arguments: dict) -> str | None:
+    """A number no real call can mean. Refused whether or not anyone is asked."""
+    if "expiration_seconds" in arguments:
+        seconds = _whole(arguments["expiration_seconds"])
+        if seconds is None or not 0 <= seconds <= _MAX_EXPIRATION_SECONDS:
+            return f"expiration_seconds must be a whole number from 0 to {_MAX_EXPIRATION_SECONDS}"
+    if "target_timestamp" in arguments and (_whole(arguments["target_timestamp"]) or 0) <= 0:
+        return "target_timestamp must be a positive whole number"
+    if name == "vote_poll":
+        votes = arguments["votes"]
+        if len(set(votes)) != len(votes):
+            return "votes must not name the same option twice"
+        conversation = arguments.get("group_id") or arguments.get("recipient")
+        poll = conversation and _stored_poll(
+            conversation, arguments["target_author"], arguments["target_timestamp"])
+        count = len(poll.get("options") or []) if poll else 0
+        if count and max(votes) >= count:
+            return f"this poll has {count} options, numbered from 0"
+    return None
+
+
 def _admin_lines(name: str, arguments: dict) -> list[str]:
     """What an account-control call really does, then every argument it was given."""
     effect = {
@@ -2332,6 +2449,11 @@ def _send_summary(
         if name == "update_group":
             if all(value is None for key, value in arguments.items() if key != "group_id"):
                 return None
+        elif name in _ACTIONS:
+            if name == "update_contact" and all(v is None for k, v in arguments.items() if k != "number"):
+                return None
+            lines.append(_ACTIONS[name])
+            lines += _target_lines(name, arguments)
         elif not (any(arguments.get(k) for k in _CONTENT_KEYS) or _resets_session(name, arguments)):
             return None
     if _resets_session(name, arguments):
@@ -2507,6 +2629,9 @@ def _precheck(name: str, arguments: dict) -> None:
         if a.get("group_id") == "":
             raise SignalError("group_id is empty; leave it out to post to My Story")
         _attachment_files([a.get("path")])
+    elif name in ("react_to_message", "vote_poll", "set_expiration_timer", "terminate_poll",
+                  "pin_message", "unpin_message"):
+        _one_conversation(a.get("recipient"), a.get("group_id"))
     elif name == "edit_message":
         _one_conversation(a.get("recipient"), a.get("group_id"))
         check_edit_text(a.get("message"))
@@ -2701,6 +2826,9 @@ async def call_tool(
         emoji = arguments["emoji"]
         if not (isinstance(emoji, str) and _SINGLE_EMOJI.fullmatch(emoji)):
             return _err("emoji must be a single emoji, without any text; nothing was sent.")
+
+    if problem := _impossible(name, arguments):
+        return _err(f"{problem}; nothing was sent or changed.")
 
     if name == "schedule_message":
         if not arguments.get("recipient") and not arguments.get("group_id"):

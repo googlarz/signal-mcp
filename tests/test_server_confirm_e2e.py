@@ -256,7 +256,8 @@ def test_readme_lists_everything_that_is_not_gated():
     readme = (Path(__file__).parent.parent / "README.md").read_text()
     paragraph = next(line for line in readme.splitlines() if line.startswith("- **Not gated:**"))
     reads = ta.READ_ONLY | {"get_unread", "get_conversation", "get_attachment"}
-    ungated = {t.name for t in server.TOOLS} - server._CONFIRM_TOOLS - reads
+    # account-control tools always ask, so they are not listed as running without asking
+    ungated = {t.name for t in server.TOOLS} - server._CONFIRM_TOOLS - server._ADMIN_TOOLS - reads
     missing = sorted(name for name in ungated if f"`{name}`" not in paragraph)
     assert not missing, missing
     assert not [name for name in server._CONFIRM_TOOLS if f"`{name}`" in paragraph]
