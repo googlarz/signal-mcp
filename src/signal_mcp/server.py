@@ -134,10 +134,11 @@ _CONFIRM_TOOLS = {
 }
 
 # Approvals asked by returning InputRequiredResult (connections without a server-to-client request
-# channel): nonce -> (tag, call, attached file state). Each is answered at most once.
+# channel): nonce -> (tag, call, attached file state, when asked). Each is answered at most once.
 _APPROVAL_KEY = secrets.token_bytes(32)
 _MAX_PENDING_APPROVALS = 100
-_pending_approvals: dict[str, tuple[str, str, list]] = {}
+_APPROVAL_SECONDS = 600  # an older yes is asked for again
+_pending_approvals: dict[str, tuple[str, str, list, tuple[float, float]]] = {}
 _APPROVAL_SCHEMA = {
     "type": "object",
     "properties": {"approve": {"type": "boolean", "title": "Approve"}},
@@ -1880,7 +1881,7 @@ TOOLS += [
             "Only this computer is accepted (localhost or a loopback address such as 127.0.0.1 or ::1, no user name or password) unless the owner listed the host in SIGNAL_MCP_WEBHOOK_HOSTS; redirects are not followed. "
             "Stored in ~/.local/share/signal-mcp/webhook.json; the receiver reads it at startup, so restart the service for a change to apply. The SIGNAL_MCP_WEBHOOK environment variable overrides it. "
             "Payload: JSON {event: 'message', timestamp, sender, recipient, group_id, body, quote_id, attachments, is_read, receipt_type, expires_in_seconds, view_once}. "
-            "Returns {status: 'webhook set', url} or {status: 'webhook cleared'}. Use get_webhook to check the value in effect."
+            "Returns {status: 'webhook set', url} (with a note for a listed host) or {status: 'webhook cleared'}. Use get_webhook to check the value in effect."
         ),
         inputSchema={
             "type": "object",
@@ -2810,15 +2811,16 @@ def _confirm_by_retry(
         del _pending_approvals[nonce]  # single use, whatever the answer was
         if not _approved(answer):
             return _NOT_APPROVED
-        if pending[2] != files:
-            return _FILES_CHANGED
-        if hmac.compare_digest(tag.encode(), sign(nonce).encode()):
-            return None
+        if _mac_dialog.elapsed(pending[3]) <= _APPROVAL_SECONDS:  # else ask again below
+            if pending[2] != files:
+                return _FILES_CHANGED
+            if hmac.compare_digest(tag.encode(), sign(nonce).encode()):
+                return None
     nonce = secrets.token_hex(16)
     tag = sign(nonce)
     while len(_pending_approvals) >= _MAX_PENDING_APPROVALS:
         del _pending_approvals[next(iter(_pending_approvals))]  # oldest first
-    _pending_approvals[nonce] = (tag, call, files)
+    _pending_approvals[nonce] = (tag, call, files, _mac_dialog.clock())
     request = ElicitRequest(params=ElicitRequestFormParams(message=question, requested_schema=_APPROVAL_SCHEMA))
     return InputRequiredResult(input_requests={"approve": request}, request_state=f"{nonce}.{tag}")
 

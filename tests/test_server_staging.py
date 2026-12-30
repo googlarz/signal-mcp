@@ -313,3 +313,41 @@ async def test_a_retry_approval_does_not_carry_over_to_other_quoted_text(client)
     second = await _call(ctx, "send_message", arguments,
                          request_state=first.request_state, input_responses=answer)
     assert isinstance(second, InputRequiredResult) and client.sent == []
+
+
+@pytest.mark.parametrize("clock_moves", ["both", "wall only"])  # the second clock stops while the Mac sleeps
+@pytest.mark.parametrize("age,sent", [(599, True), (601, False)])
+async def test_an_approval_expires_after_ten_minutes(monkeypatch, client, clock_moves, age, sent):
+    now = [1000.0, 50.0]
+    monkeypatch.setattr(server._mac_dialog, "clock", lambda: (now[0], now[1]))
+    ctx = _ctx(can_send_request=False)
+    arguments = {"recipient": THEM, "message": "m"}
+    first = await _call(ctx, "send_message", arguments)
+    now[0] += age
+    if clock_moves == "both":
+        now[1] += age
+    answer = {"approve": {"action": "accept", "content": {"approve": True}}}
+    out = await _call(ctx, "send_message", arguments,
+                      request_state=first.request_state, input_responses=answer)
+    assert bool(client.sent) is sent
+    if sent:
+        return
+    assert isinstance(out, InputRequiredResult) and out.request_state != first.request_state
+    again = await _call(ctx, "send_message", arguments,
+                        request_state=first.request_state, input_responses=answer)
+    assert isinstance(again, InputRequiredResult) and not client.sent  # the old state is gone
+    done = await _call(ctx, "send_message", arguments,
+                       request_state=out.request_state, input_responses=answer)
+    assert not done.is_error and len(client.sent) == 1
+
+
+async def test_a_late_no_is_still_a_no(monkeypatch, client):
+    now = [1000.0]
+    monkeypatch.setattr(server._mac_dialog, "clock", lambda: (now[0], now[0]))
+    ctx = _ctx(can_send_request=False)
+    arguments = {"recipient": THEM, "message": "m"}
+    first = await _call(ctx, "send_message", arguments)
+    now[0] += 3600
+    out = await _call(ctx, "send_message", arguments, request_state=first.request_state,
+                      input_responses={"approve": {"action": "decline"}})
+    assert out.is_error and "did not approve" in out.content[0].text and not client.sent
