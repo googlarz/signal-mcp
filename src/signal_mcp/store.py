@@ -14,6 +14,7 @@ from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
+from . import config as _config
 from .models import Attachment, Message
 
 logger = logging.getLogger(__name__)
@@ -258,10 +259,11 @@ def _backup_path() -> Path:
     return DB_PATH.with_name(DB_PATH.name + ".pre-1.45.bak")
 
 
-def _remove_backup() -> None:
-    """The copy made before the merge must not outlive what the user deletes."""
+def _remove_side_copies() -> None:
+    """Message text kept outside the database must not outlive what the user deletes: the copy
+    made before the merge, and the envelopes that could not be processed."""
     path = _backup_path()
-    for file in (path, path.with_name(path.name + ".tmp")):
+    for file in (path, path.with_name(path.name + ".tmp"), _config.FAILED_ENVELOPES_FILE):
         file.unlink(missing_ok=True)
 
 
@@ -726,7 +728,7 @@ def clear_store() -> int:
     """Delete ALL locally stored messages and attachments. Returns count deleted."""
     init_db()
     with _db(immediate=True) as conn:
-        _remove_backup()
+        _remove_side_copies()
         count = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
         conn.execute("DELETE FROM attachments")
         conn.execute("DELETE FROM messages")
@@ -741,7 +743,7 @@ def delete_conversation_messages(recipient: str, own_number: str = "") -> int:
     _where, params = _conversation_where(recipient, own_number)
     params = tuple(params)
     with _db(immediate=True) as conn:
-        _remove_backup()
+        _remove_side_copies()
         count = conn.execute(f"SELECT COUNT(*) FROM messages WHERE {_where}", params).fetchone()[0]
         if count == 0:
             return 0
@@ -849,7 +851,7 @@ def prune_old_messages(days: int = 180) -> int:
     init_db()
     cutoff_ms = int((datetime.now().timestamp() - days * 86400) * 1000)
     with _db(immediate=True) as conn:
-        _remove_backup()
+        _remove_side_copies()
         count = conn.execute(
             "SELECT COUNT(*) FROM messages WHERE timestamp < ?", (cutoff_ms,)
         ).fetchone()[0]

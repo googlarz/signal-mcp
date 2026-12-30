@@ -8,7 +8,7 @@ import sys
 
 import pytest
 
-from signal_mcp import store
+from signal_mcp import config, store
 
 OWN = "+15550000000"
 ALICE, BOB = "+15550000001", "+15550000002"
@@ -185,16 +185,18 @@ def test_two_processes_migrate_once(db, tmp_path):
     lambda: store.delete_conversation_messages("+15550009999"),  # no live row: the copy may still have some
     lambda: store.prune_old_messages(days=1),
 ], ids=["clear", "conversation", "conversation-with-no-live-row", "prune"])
-def test_deleting_messages_removes_the_backup_too(db, delete):
+def test_deleting_messages_removes_the_backup_and_the_failed_envelopes(db, delete):
     build_old_db(db, TWINS)
     store.init_db()
     leftover = db.with_name(db.name + ".pre-1.45.bak.tmp")  # a copy cut short by a kill
     leftover.write_bytes(b"half a database")
     assert backup_of(db).exists()
+    config.FAILED_ENVELOPES_FILE.write_text('{"dataMessage": {"message": "secret"}}\n')  # raw message text
 
     delete()
 
     assert not backup_of(db).exists() and not leftover.exists()
+    assert not config.FAILED_ENVELOPES_FILE.exists()
 
 
 def test_the_backup_path_is_logged_once(db, monkeypatch, caplog):
