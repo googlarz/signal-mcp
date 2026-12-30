@@ -857,29 +857,48 @@ async def _finish(coro):
     return task.result()
 
 
-def _change_target(envelope: dict) -> int | None:
-    """The timestamp of the message a delete or an edit changes, None for anything else."""
+def _about(envelope: dict, account: str) -> tuple[int | None, set[str], bool]:
+    """(timestamp, author's names) of the message *envelope* is or, for a delete or an edit,
+    changes; the last value says which."""
     data = envelope.get("envelope", envelope)
-    message = data.get("dataMessage") or (data.get("syncMessage") or {}).get("sentMessage") or {}
+    sent = (data.get("syncMessage") or {}).get("sentMessage")
+    message = sent or data.get("dataMessage") or {}
     edit = data.get("editMessage") or message.get("editMessage") or {}
     remote = message.get("remoteDelete") or {}
-    return (edit.get("targetSentTimestamp") or remote.get("targetTimestamp") or remote.get("timestamp")
-            or (message.get("adminDelete") or {}).get("targetSentTimestamp"))
+    target = edit.get("targetSentTimestamp") or remote.get("targetTimestamp") or remote.get("timestamp")
+    authors = [account] if sent else [data.get(k) for k in ("source", "sourceNumber", "sourceUuid")]
+    if admin := message.get("adminDelete"):
+        target = admin.get("targetSentTimestamp")
+        authors = [admin.get("targetAuthorNumber"), admin.get("targetAuthorUuid")]
+    return (target or message.get("timestamp") or data.get("timestamp"),
+            {name for name in authors if name}, bool(target))
 
 
-def _waits_for(lines: list[bytes], envelope: dict) -> bool:
+def _waits_for(lines: list[bytes], envelope: dict, account: str) -> bool:
     """Whether *envelope* changes a message that one of the set-aside *lines* is about. It then
     has to be applied again after that line, so it is set aside behind it."""
-    target = _change_target(envelope)
-    return bool(target) and any(str(target).encode() in line for line in lines)
+    target, authors, changes = _about(envelope, account)
+    if not changes:
+        return False
+    for line in lines:
+        try:
+            timestamp, names, _ = _about(json.loads(line), account)
+        except (ValueError, AttributeError):  # cut off: the whole number and an author's name
+            number = re.escape(str(target).encode())
+            if re.search(rb"(?<!\d)" + number + rb"(?!\d)", line) and any(a.encode() in line for a in authors):
+                return True
+        else:
+            if timestamp == target and authors & names:
+                return True
+    return False
 
 
-def _keep_failed_envelope(raw: str, why: Exception | None) -> None:
+def _keep_failed_envelope(raw: str, why: Exception | None, account: str = "") -> None:
     """Append an envelope that could not be processed to the owner-only file, up to its cap.
 
     signal-cli has already taken it off the server, so this is the only copy. Nothing of its
-    content goes into the log. why None: an applied delete or edit, kept only if it has to be
-    applied again after a set-aside message.
+    content goes into the log. why None: an applied envelope, kept only if it is a delete or an
+    edit of *account*'s store that has to be applied again after a set-aside message.
     """
     path = _config.FAILED_ENVELOPES_FILE
     line = (raw.rstrip("\n") + "\n").encode()
@@ -889,7 +908,7 @@ def _keep_failed_envelope(raw: str, why: Exception | None) -> None:
         _config.private_dir(path.parent)
         with _store.failed_envelopes_lock():
             if why is None and not (path.exists()
-                                    and _waits_for(path.read_bytes().splitlines(), json.loads(raw))):
+                                    and _waits_for(path.read_bytes().splitlines(), json.loads(raw), account)):
                 return
             if (path.stat().st_size if path.exists() else 0) + len(line) > _FAILED_ENVELOPES_CAP:
                 logger.error("%s (%s), and %s is full: it is lost", what, cause, path)
@@ -1844,8 +1863,8 @@ class SignalClient:
         for left in reversed(range(_HANDLE_ATTEMPTS)):
             try:
                 msg = self._apply_envelope(envelope)
-                if _change_target(envelope) and _config.FAILED_ENVELOPES_FILE.exists():
-                    _keep_failed_envelope(json.dumps(envelope), None)
+                if _config.FAILED_ENVELOPES_FILE.exists():
+                    _keep_failed_envelope(json.dumps(envelope), None, self.account)
                 return msg
             except Exception as e:
                 if not (left and _store.is_busy(e)):
@@ -1897,7 +1916,7 @@ class SignalClient:
                     else:
                         if msg:
                             messages.append(msg)
-                        if _waits_for(kept, envelope):
+                        if _waits_for(kept, envelope, self.account):
                             kept.append(line)
                 if len(kept) < len(lines):
                     _store.rewrite_failed_envelopes(kept)

@@ -384,6 +384,42 @@ def test_a_delete_of_a_message_that_is_not_set_aside_is_not_kept(client, monkeyp
     assert len(config.FAILED_ENVELOPES_FILE.read_text().splitlines()) == 1
 
 
+def by(sender, data):
+    data["envelope"]["source"] = sender
+    return data
+
+
+@pytest.mark.parametrize("later", [
+    remote_delete(100),  # its digits are part of the set-aside message's timestamp
+    by("+15550000009", remote_delete(1000)),  # another author's message of that millisecond
+    edit(100, 3000, "v2"),
+], ids=["part-of-a-number", "another-author", "edit"])
+def test_a_later_change_of_another_message_is_not_set_aside(client, monkeypatch, later):
+    sideline(monkeypatch, client, envelope(1000, "one"))
+    client._handle_envelope(later)
+    assert len(config.FAILED_ENVELOPES_FILE.read_text().splitlines()) == 1
+
+
+def test_a_delete_under_the_authors_other_name_is_set_aside(client, monkeypatch):
+    message, delete = envelope(1000, "one"), remote_delete(1000)
+    message["envelope"] |= {"sourceUuid": "0d5a1f2e-1111-4222-8333-944455556666"}
+    delete["envelope"] |= {"source": "0d5a1f2e-1111-4222-8333-944455556666"}
+    sideline(monkeypatch, client, message)
+    client._handle_envelope(delete)
+    assert len(config.FAILED_ENVELOPES_FILE.read_text().splitlines()) == 2
+
+
+@pytest.mark.parametrize("cut, kept", [
+    ('{"envelope": {"source": "%s", "timestamp": 1000, "data' % ALICE, 2),
+    ('{"envelope": {"source": "%s", "timestamp": 10000, "data' % ALICE, 1),
+    ('{"envelope": {"source": "+15550000009", "timestamp": 1000, "data', 1),
+], ids=["same", "longer-number", "other-sender"])
+def test_a_cut_off_line_counts_only_with_the_whole_number_and_the_sender(client, cut, kept):
+    set_aside(cut)
+    client._handle_envelope(remote_delete(1000))
+    assert len(config.FAILED_ENVELOPES_FILE.read_text().splitlines()) == kept
+
+
 # ── the RPC permit is free while the daemon is recovered ─────────────────────
 
 async def test_no_rpc_permit_is_held_while_the_daemon_is_restarted(client, monkeypatch):
