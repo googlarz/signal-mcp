@@ -1410,8 +1410,12 @@ def cancel_scheduled(job_id: int):
 
 @cli.command("run-scheduled")
 def run_scheduled():
-    """Process and send any scheduled messages that are due now."""
+    """Process and send any scheduled messages that are due now. Exits 1 if any stay pending."""
+    from datetime import datetime as _dt
+    pending = False
+
     async def _run():
+        nonlocal pending
         async with SignalClient() as client:
             results = await client.process_scheduled_messages()
             if not results:
@@ -1427,10 +1431,15 @@ def run_scheduled():
                     click.echo(f"  Pending id={r['id']}: {r['error']}", err=True)
                 else:
                     click.echo(f"  Failed id={r['id']}: {r['error']}", err=True)
+            # also what could not be claimed: reported as failed, but still waiting
+            pending = (any(r["status"] == "pending" for r in results)
+                       or bool(_store.get_pending_scheduled(now=_dt.now())))
     try:
         run(_run())
     except SignalError as e:
         click.echo(f"Error: {e}", err=True)
+        sys.exit(1)
+    if pending:
         sys.exit(1)
 
 

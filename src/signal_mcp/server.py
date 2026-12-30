@@ -131,6 +131,8 @@ _CONFIRM_TOOLS = {
     "update_contact",
     # members and contacts see these: who is in a group and runs it, your username, your receipts
     "leave_group", "terminate_group", "update_account", "update_configuration",
+    # shows your profile to a group or a stranger
+    "join_group", "send_message_request_response",
 }
 
 # Approvals asked by returning InputRequiredResult (connections without a server-to-client request
@@ -203,6 +205,7 @@ _DAEMON_FREE = {
     "prune_store", "mark_as_unread",
     "list_scheduled_messages", "cancel_scheduled_message", "schedule_message",
     "set_webhook", "get_webhook", "status",
+    "receive_direct",
 }
 # Tools NOT in _DAEMON_FREE call ensure_daemon() automatically before executing.
 # get_unread calls _freshen_store() (which may call receive_messages) if no
@@ -527,7 +530,7 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "timeout": {"type": "integer", "description": "Seconds to wait for messages (default: 5)", "default": 5},
-                "max_messages": {"type": "integer", "description": "Return after this many messages (default: no limit)"},
+                "max_messages": {"type": "integer", "description": "Return after this many messages (default: 100)"},
             },
         },
     ),
@@ -546,7 +549,7 @@ TOOLS = [
             "type": "object",
             "properties": {
                 "timeout": {"type": "integer", "description": "Seconds to wait for messages (default: 5)", "default": 5},
-                "max_messages": {"type": "integer", "description": "Return after this many messages (default: no limit)"},
+                "max_messages": {"type": "integer", "description": "Return after this many messages (default: 100)"},
                 "ignore_attachments": {"type": "boolean", "description": "Don't download attachments", "default": False},
                 "ignore_stories": {"type": "boolean", "description": "Don't receive story messages", "default": False},
                 "ignore_avatars": {"type": "boolean", "description": "Don't download avatars", "default": False},
@@ -1981,6 +1984,7 @@ TOOLS += [
         name="run_scheduled_messages",
         description=(
             "Send every scheduled message whose send_at time has passed and is still pending. "
+            "Unlike `signal-mcp run-scheduled`, this tool first starts the signal-cli daemon if it is not running (never while the watch service is installed). "
             "No parameters. Call this (or run `signal-mcp run-scheduled` from cron) after their time; due messages are sent late, never dropped. "
             "The watch service also does it about once a minute, but only if switched on (`signal-mcp receive --watch --send-scheduled`, `signal-mcp install-service --send-scheduled` or SIGNAL_MCP_SEND_SCHEDULED=1; off by default, never when SIGNAL_MCP_CONFIRM_SENDS is on in the watch's environment). "
             "Each due job is sent at most once as a real Signal message: 'sending' while in flight (not cancellable), then 'sent' or 'failed' (failed jobs are not retried; one stuck in 'sending' for 15 minutes is marked 'failed' and never resent). Safe to call when nothing is due. "
@@ -2032,6 +2036,7 @@ async def _list_tools(ctx: ServerRequestContext, params: RequestParams) -> ListT
 # take either, and the client sends to group_id when both are given.
 _DEST_KEYS = ("recipient", "username", "group_id")
 _DEST_BY_TOOL = {
+    "send_message_request_response": ("sender",),
     "send_message": ("recipient", "username"),
     "send_attachment": ("recipient", "username"),
     "send_sticker": ("recipient",),
@@ -2386,6 +2391,8 @@ def _resets_session(name: str, arguments: dict) -> bool:
 
 # The gated tools that carry no text of their own: what each does, shown in its preview.
 _ACTIONS = {
+    "send_message_request_response": "Answers this message request: accepting lets them message you and "
+                                     "see your profile; declining deletes it.",
     "react_to_message": "Sends a reaction that others in this conversation see.",
     "send_read_receipt": "Tells the sender that you have read these messages.",
     "vote_poll": "Casts your vote, visible to others in the conversation.",
@@ -2402,6 +2409,7 @@ _ACTIONS = {
 }
 # Account settings others notice: what the preview gives as the destination
 _SETTINGS = {
+    "join_group": "the group behind this invite link; joining shows your number and profile to it",
     "update_account": "your account (others can see your username and how you can be found)",
     "update_configuration": "your settings (others notice whether you send receipts and typing indicators)",
 }

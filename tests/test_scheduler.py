@@ -461,4 +461,4 @@ def test_only_a_claimed_job_can_be_released():
 def test_run_scheduled_says_pending_not_failed():
     job = _due()
     result = CliRunner().invoke(cli, ["run-scheduled"])  # conftest: nothing listens on the daemon port
-    assert result.exit_code == 0 and f"Pending id={job}" in result.output and "Failed" not in result.output
+    assert result.exit_code == 1 and f"Pending id={job}" in result.output and "Failed" not in result.output
