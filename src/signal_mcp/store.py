@@ -30,6 +30,7 @@ _init_lock = threading.Lock()  # a new database must be set up by one thread at 
 
 _BUSY_ATTEMPTS = 40
 _BUSY_PAUSE = 0.05
+_FILE_WAIT = 60  # a replay holds the set-aside file while it stores what is in it
 
 
 def is_busy(error: Exception) -> bool:
@@ -80,9 +81,6 @@ def _db(immediate: bool = False):
     writes what it read -- otherwise two processes can both act on the old value.
     """
     conn = _connect()
-    if getattr(_thread_local, "joined", False):  # inside write_lock(): it commits or rolls back
-        yield conn
-        return
     try:
         if immediate:
             conn.execute("BEGIN IMMEDIATE")
@@ -92,23 +90,6 @@ def _db(immediate: bool = False):
         conn.rollback()
         raise
     # Connection is kept open for reuse — not closed here
-
-
-@contextmanager
-def write_lock():
-    """One write transaction around several store calls, so no delete can come between them."""
-    init_db()
-    with _db(immediate=True):
-        _thread_local.joined = True
-        try:
-            yield
-        finally:
-            _thread_local.joined = False
-
-
-def deletion_mark() -> str | None:
-    """Changes whenever the user deletes messages or set-aside envelopes."""
-    return get_meta("deletions")
 
 
 def init_db() -> None:
@@ -289,7 +270,6 @@ def _backup_path() -> Path:
 def _after_user_delete(conn: sqlite3.Connection) -> None:
     """Call inside the deleting transaction: what the user removed must not survive or come back."""
     _remove_side_copies()
-    _count_deletion(conn)
     # Signal Desktop still has the messages; its sync must not import them again (see sync_from_desktop)
     conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('desktop_deleted_at', ?)",
                  (str(int(time.time() * 1000)),))
@@ -297,9 +277,17 @@ def _after_user_delete(conn: sqlite3.Connection) -> None:
                  " SELECT 'desktop_delete_floor', value FROM meta WHERE key = 'desktop_last_received'")
 
 
-def _count_deletion(conn: sqlite3.Connection) -> None:
-    conn.execute("INSERT INTO meta (key, value) VALUES ('deletions', '1')"
-                 " ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1")
+def failed_envelopes_lock():
+    """Held for every read and write of the set-aside envelopes. Taken before the database,
+    never inside a transaction."""
+    path = _config.FAILED_ENVELOPES_FILE
+    return _config.file_lock(path.with_name(path.name + ".lock"), wait=_FILE_WAIT, record_pid=False)
+
+
+def _forget_aliases(conn: sqlite3.Connection, name: str | None = None) -> None:
+    """Forget which number and UUID are one account: all of them, or the pair *name* is in."""
+    conn.execute("DELETE FROM meta WHERE substr(key, 1, 6) = 'alias:' AND (? IS NULL OR key = ? OR value = ?)",
+                 (name, f"alias:{(name or '').lower()}", name))
 
 
 def rewrite_failed_envelopes(lines: list[bytes]) -> None:
@@ -349,7 +337,7 @@ def _older_than(line: bytes, cutoff_ms: int) -> bool:
         return False  # its age can't be told
 
 
-def _drop_set_aside(conn: sqlite3.Connection, covered) -> None:
+def _drop_set_aside(covered) -> None:
     """Remove the set-aside envelopes a delete covers, when it has no stored message to remove."""
     path = _config.FAILED_ENVELOPES_FILE
     if not path.exists():
@@ -358,7 +346,6 @@ def _drop_set_aside(conn: sqlite3.Connection, covered) -> None:
     kept = [line for line in lines if not covered(line)]
     if len(kept) < len(lines):
         rewrite_failed_envelopes(kept)
-        _count_deletion(conn)
 
 
 def _remove_side_copies() -> None:
@@ -492,8 +479,8 @@ def save_alias(number: str | None, uuid: str | None) -> None:
 def _same_message(conn: sqlite3.Connection, a: tuple, b: tuple, own_number: str) -> str | None:
     """Whether two (sender, recipient, group_id, body) with one timestamp are one message.
 
-    None: no. "author": yes, and both are certainly by one author. "text": taken for one on the
-    text alone, because a live capture names an author by number and a Signal Desktop import may
+    None: no. "certain": yes, sender and conversation are certainly the same. "text": taken for one
+    on the text alone, because a live capture names an author by number and a Signal Desktop import may
     name the same one by UUID. One author needs no text: an edited message is still that message.
     """
     (a_from, a_to, a_group, a_body), (b_from, b_to, b_group, b_body) = a, b
@@ -508,11 +495,11 @@ def _same_message(conn: sqlite3.Connection, a: tuple, b: tuple, own_number: str)
         return None
     if not (author and to) and not _same_text(a_body, b_body):
         return None
-    return "author" if author else "text"
+    return "certain" if author and to else "text"
 
 
-def _find_same(conn: sqlite3.Connection, msg: Message, own_number: str) -> str | None:
-    """The id of the row that already holds *msg*, or None.
+def _find_same(conn: sqlite3.Connection, msg: Message, own_number: str) -> tuple[str | None, bool]:
+    """(id of the row that already holds *msg* or None, whether sender and conversation are certain).
 
     A row taken for it on the text alone does not count when *msg* brings files and either text is
     empty: an empty text proves nothing, and the files may be somebody else's.
@@ -522,18 +509,18 @@ def _find_same(conn: sqlite3.Connection, msg: Message, own_number: str) -> str |
     for row in conn.execute("SELECT id, sender, recipient, group_id, body FROM messages WHERE timestamp = ?",
                             (int(msg.timestamp.timestamp() * 1000),)):
         match = _same_message(conn, identity, tuple(row)[1:], own_number)
-        if match == "author":
-            return row["id"]
+        if match == "certain":
+            return row["id"], True
         if match and not (msg.attachments and not ((msg.body or "").strip() and row["body"].strip())):
             by_text = by_text or row["id"]
-    return by_text
+    return by_text, False
 
 
 def stored_attachment_paths(msg: Message, own_number: str = "") -> set[str]:
     """The files already recorded for the stored copy of *msg*, so they are not copied again."""
     init_db()
     with _db() as conn:
-        if not (message_id := _find_same(conn, msg, own_number)):
+        if not (message_id := _find_same(conn, msg, own_number)[0]):
             return set()
         return {r["local_path"] for r in conn.execute(
             "SELECT local_path FROM attachments WHERE message_id = ?", (message_id,)) if r["local_path"]}
@@ -564,15 +551,11 @@ def _insert(conn: sqlite3.Connection, msg: Message, own_number: str) -> bool:
     The caller holds the write lock, so nothing can slip in between the look-up and the insert.
     """
     ts = int(msg.timestamp.timestamp() * 1000)
-    if stored := _find_same(conn, msg, own_number):
-        if msg.attachments:
-            sender = conn.execute("SELECT sender FROM messages WHERE id = ?", (stored,)).fetchone()[0]
-            if _same_author(conn, msg.sender, sender, own_number):  # files only for a certain match
-                _add_attachments(conn, stored, msg.attachments)
+    stored, certain = _find_same(conn, msg, own_number)
+    if stored:
+        if certain:  # files only go where they certainly belong
+            _add_attachments(conn, stored, msg.attachments)
         return False
-    if deleted := conn.execute("SELECT value FROM meta WHERE key = ?",
-                               (_tombstone_key(ts, msg.sender),)).fetchone():
-        msg.extras = msg.extras | json.loads(deleted[0])
     new_id = msg.id
     if new_id == str(ts):  # another message of this millisecond may hold it
         n = 1
@@ -752,20 +735,18 @@ def get_message_body(timestamp_ms: int, sender: str) -> str | None:
 
 def update_message_body(
     target_timestamp_ms: int, new_body: str, sender: str | list[str | None] | None = None,
-    edited_at: int = 0,
 ) -> bool:
     """Update a stored message's body after an edit. Also syncs FTS index. True if it was found.
 
     sender: the author's identifier(s); restricts the update to that author, preventing
     accidental collision when two messages have the same millisecond timestamp.
-    edited_at: when the edit was made; one older than the last applied changes nothing.
     """
     senders = [s for s in (sender if isinstance(sender, list) else [sender]) if s]
     init_db()
     with _db(immediate=True) as conn:
         if senders:
             row = conn.execute(
-                "SELECT rowid, id, sender, body, extras FROM messages"
+                "SELECT rowid, id, sender, body FROM messages"
                 f" WHERE timestamp = ? AND sender IN ({','.join('?' * len(senders))})",
                 (target_timestamp_ms, *senders),
             ).fetchone()
@@ -775,18 +756,12 @@ def update_message_body(
             # one the edit applies to — updating an arbitrary row could silently
             # overwrite an unrelated message, so skip rather than guess.
             rows = conn.execute(
-                "SELECT rowid, id, sender, body, extras FROM messages WHERE timestamp = ? LIMIT 2",
+                "SELECT rowid, id, sender, body FROM messages WHERE timestamp = ? LIMIT 2",
                 (target_timestamp_ms,),
             ).fetchall()
             row = rows[0] if len(rows) == 1 else None
         if not row:
             return False
-        extras = json.loads(row["extras"]) if row["extras"] else {}
-        if edited_at:
-            if extras.get("edited_at", 0) > edited_at:
-                return True
-            conn.execute("UPDATE messages SET extras = ? WHERE id = ?",
-                         (json.dumps(extras | {"edited_at": edited_at}), row["id"]))
         conn.execute("UPDATE messages SET body = ? WHERE id = ?", (new_body, row["id"]))
         # Sync FTS: remove stale entry, insert updated
         conn.execute(
@@ -800,16 +775,11 @@ def update_message_body(
     return True
 
 
-def _tombstone_key(timestamp_ms: int, sender: str) -> str:
-    return f"tombstone:{timestamp_ms}:{sender}"
-
-
 def mark_deleted(target_timestamp_ms: int | None, senders: list, flag: dict) -> bool:
     """Merge *flag* into the extras of the message (timestamp, any of *senders*).
 
     Used for incoming remote/admin deletes. The body is left intact on purpose
-    (see SignalClient._apply_delete). Returns True if a message was flagged; if it is not
-    stored (yet), the flag is remembered and set when it is.
+    (see SignalClient._apply_delete). Returns True if a message was flagged.
     """
     senders = [s for s in senders if s]
     if not target_timestamp_ms or not senders:
@@ -822,8 +792,6 @@ def mark_deleted(target_timestamp_ms: int | None, senders: list, flag: dict) -> 
             [target_timestamp_ms, *senders],
         ).fetchone()
         if not row:
-            conn.executemany("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
-                             [(_tombstone_key(target_timestamp_ms, s), json.dumps(flag)) for s in senders])
             return False
         extras = json.loads(row["extras"]) if row["extras"] else {}
         conn.execute(
@@ -943,11 +911,11 @@ def count_conversation(
 def clear_store() -> int:
     """Delete ALL locally stored messages and attachments. Returns count deleted."""
     init_db()
-    with _db(immediate=True) as conn:
+    with failed_envelopes_lock(), _db(immediate=True) as conn:
+        _forget_aliases(conn)
         count = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
         if count == 0:  # "everything" still covers the copies; the sync marks stay
             _remove_side_copies()
-            _count_deletion(conn)
             return 0
         _after_user_delete(conn)
         conn.execute("DELETE FROM attachments")
@@ -962,10 +930,11 @@ def delete_conversation_messages(recipient: str, own_number: str = "") -> int:
     init_db()
     _where, params = _conversation_where(recipient, own_number)
     params = tuple(params)
-    with _db(immediate=True) as conn:
+    with failed_envelopes_lock(), _db(immediate=True) as conn:
+        _forget_aliases(conn, recipient)
         count = conn.execute(f"SELECT COUNT(*) FROM messages WHERE {_where}", params).fetchone()[0]
         if count == 0:
-            _drop_set_aside(conn, lambda line: _in_conversation(line, recipient, own_number))
+            _drop_set_aside(lambda line: _in_conversation(line, recipient, own_number))
             return 0
         _after_user_delete(conn)
         conn.execute(
@@ -1071,12 +1040,12 @@ def prune_old_messages(days: int = 180) -> int:
         raise ValueError("days must be a positive integer")
     init_db()
     cutoff_ms = int((datetime.now().timestamp() - days * 86400) * 1000)
-    with _db(immediate=True) as conn:
+    with failed_envelopes_lock(), _db(immediate=True) as conn:
         count = conn.execute(
             "SELECT COUNT(*) FROM messages WHERE timestamp < ?", (cutoff_ms,)
         ).fetchone()[0]
         if count == 0:
-            _drop_set_aside(conn, lambda line: _older_than(line, cutoff_ms))
+            _drop_set_aside(lambda line: _older_than(line, cutoff_ms))
             return 0
         _after_user_delete(conn)
         conn.execute(

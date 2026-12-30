@@ -857,28 +857,52 @@ async def _finish(coro):
     return task.result()
 
 
-def _keep_failed_envelope(raw: str, why: Exception) -> None:
+def _change_target(envelope: dict) -> int | None:
+    """The timestamp of the message a delete or an edit changes, None for anything else."""
+    data = envelope.get("envelope", envelope)
+    message = data.get("dataMessage") or (data.get("syncMessage") or {}).get("sentMessage") or {}
+    edit = data.get("editMessage") or message.get("editMessage") or {}
+    remote = message.get("remoteDelete") or {}
+    return (edit.get("targetSentTimestamp") or remote.get("targetTimestamp") or remote.get("timestamp")
+            or (message.get("adminDelete") or {}).get("targetSentTimestamp"))
+
+
+def _waits_for(lines: list[bytes], envelope: dict) -> bool:
+    """Whether *envelope* changes a message that one of the set-aside *lines* is about. It then
+    has to be applied again after that line, so it is set aside behind it."""
+    target = _change_target(envelope)
+    return bool(target) and any(str(target).encode() in line for line in lines)
+
+
+def _keep_failed_envelope(raw: str, why: Exception | None) -> None:
     """Append an envelope that could not be processed to the owner-only file, up to its cap.
 
     signal-cli has already taken it off the server, so this is the only copy. Nothing of its
-    content goes into the log.
+    content goes into the log. why None: an applied delete or edit, kept only if it has to be
+    applied again after a set-aside message.
     """
     path = _config.FAILED_ENVELOPES_FILE
     line = (raw.rstrip("\n") + "\n").encode()
+    what = "could not process an incoming envelope" if why else "could not set a later change aside"
+    cause = type(why).__name__ if why else "-"
     try:
         _config.private_dir(path.parent)
-        if (path.stat().st_size if path.exists() else 0) + len(line) > _FAILED_ENVELOPES_CAP:
-            logger.error("could not process an incoming envelope (%s), and %s is full: it is lost",
-                         type(why).__name__, path)
-            return
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        try:
-            os.write(fd, line)
-        finally:
-            os.close(fd)
-        logger.error("could not process an incoming envelope (%s); it was kept in %s", type(why).__name__, path)
-    except OSError as e:
-        logger.error("could not process an incoming envelope (%s) or keep it (%s)", type(why).__name__, e)
+        with _store.failed_envelopes_lock():
+            if why is None and not (path.exists()
+                                    and _waits_for(path.read_bytes().splitlines(), json.loads(raw))):
+                return
+            if (path.stat().st_size if path.exists() else 0) + len(line) > _FAILED_ENVELOPES_CAP:
+                logger.error("%s (%s), and %s is full: it is lost", what, cause, path)
+                return
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.write(fd, line)
+            finally:
+                os.close(fd)
+        if why:
+            logger.error("%s (%s); it was kept in %s", what, cause, path)
+    except (OSError, _config.LockBusy) as e:
+        logger.error("%s (%s) or keep it (%s)", what, cause, e)
 
 
 # set where a missing daemon is not a reason to start one (see _starts_no_daemon)
@@ -1819,7 +1843,10 @@ class SignalClient:
         """
         for left in reversed(range(_HANDLE_ATTEMPTS)):
             try:
-                return self._apply_envelope(envelope)
+                msg = self._apply_envelope(envelope)
+                if _change_target(envelope) and _config.FAILED_ENVELOPES_FILE.exists():
+                    _keep_failed_envelope(json.dumps(envelope), None)
+                return msg
             except Exception as e:
                 if not (left and _store.is_busy(e)):
                     _keep_failed_envelope(json.dumps(envelope), e)
@@ -1847,41 +1874,35 @@ class SignalClient:
     def _replay_failed(self) -> list[Message]:
         """Try the envelopes set aside earlier again; the caller holds the account lock.
 
-        Lines that can now be processed are removed, broken ones stay. A busy store ends the
-        attempt. Each line, and the rewrite, is one write transaction that first checks that
-        nothing was deleted since the file was read: what the user removed must not come back.
+        Lines that can now be processed are removed, broken ones stay, a busy store ends the
+        attempt. The file stays locked throughout, so deleting messages waits for it and nothing
+        the user removed is stored again.
         """
         path = _config.FAILED_ENVELOPES_FILE
+        messages, kept = [], []
         try:
             if not path.exists():
                 return []
-            mark = _store.deletion_mark()
-            lines = path.read_bytes().splitlines()
-        except (OSError, sqlite3.Error) as e:
-            logger.error("could not read %s: %s", path, e)
-            return []
-        messages, kept = [], []
-        for number, line in enumerate(lines):
-            try:
-                with _store.write_lock():
-                    if not path.exists() or _store.deletion_mark() != mark:
-                        return messages
-                    msg = self._apply_envelope(json.loads(line))
-            except Exception as e:
-                if _store.is_busy(e):
-                    kept += lines[number:]
-                    break
-                kept.append(line)
-            else:
-                if msg:
-                    messages.append(msg)
-        if len(kept) < len(lines):
-            try:
-                with _store.write_lock():
-                    if _store.deletion_mark() == mark and path.exists():
-                        _store.rewrite_failed_envelopes(kept + path.read_bytes().splitlines()[len(lines):])
-            except (OSError, sqlite3.Error) as e:  # the lines are tried again; the store drops repeats
-                logger.error("could not rewrite %s: %s", path, e)
+            with _store.failed_envelopes_lock():
+                lines = path.read_bytes().splitlines() if path.exists() else []
+                for number, line in enumerate(lines):
+                    try:
+                        envelope = json.loads(line)
+                        msg = self._apply_envelope(envelope)
+                    except Exception as e:
+                        if _store.is_busy(e):
+                            kept += lines[number:]
+                            break
+                        kept.append(line)
+                    else:
+                        if msg:
+                            messages.append(msg)
+                        if _waits_for(kept, envelope):
+                            kept.append(line)
+                if len(kept) < len(lines):
+                    _store.rewrite_failed_envelopes(kept)
+        except (OSError, _config.LockBusy) as e:  # tried again next time; the store drops repeats
+            logger.error("could not replay %s: %s", path, e)
         return messages
 
     def _apply_edit(self, data: dict, edit: dict, sync: dict | None) -> Message | None:
@@ -1895,8 +1916,7 @@ class SignalClient:
             return None
         authors = ([self.account] if sync
                    else [data.get("source"), data.get("sourceNumber"), data.get("sourceUuid")])
-        edited_at = new.get("timestamp") or data.get("timestamp") or 0
-        if _store.update_message_body(target, new.get("message") or "", authors, edited_at):
+        if _store.update_message_body(target, new.get("message") or "", authors):
             return None
         original = {**new, "timestamp": target}
         if sync:
@@ -1909,8 +1929,6 @@ class SignalClient:
         if not msg:
             return None
         msg.extras["edited"] = True
-        if edited_at:
-            msg.extras["edited_at"] = edited_at
         return msg if _store.save_message(msg, self.account) else None
 
     def _apply_delete(self, envelope: dict) -> bool:

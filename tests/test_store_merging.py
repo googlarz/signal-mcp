@@ -2,6 +2,7 @@
 
 import json
 import shutil
+import threading
 from datetime import datetime
 
 import pytest
@@ -247,9 +248,8 @@ OTHER = "+15550000002"
 def test_deleting_a_conversation_without_rows_still_drops_its_set_aside_envelopes():
     keep = [incoming("another", source=OTHER), incoming("in a group", group=GROUP), sent("to another", OTHER)]
     set_aside(incoming("secret"), sent("secret too", ALICE), '{"envelope": {"source": "%s", "cut' % ALICE, *keep)
-    mark = store.deletion_mark()
     assert store.delete_conversation_messages(ALICE, OWN) == 0
-    assert left() == keep and store.deletion_mark() != mark
+    assert left() == keep
 
 
 def test_deleting_a_group_without_rows_drops_only_its_envelopes():
@@ -264,3 +264,62 @@ def test_pruning_without_rows_still_drops_old_set_aside_envelopes():
     set_aside(incoming("old"), new)
     assert store.prune_old_messages(days=30) == 0
     assert left() == [new]
+
+
+# ── who is who is forgotten with the messages ────────────────────────────────
+
+def aliases():
+    with store._db() as conn:
+        return sorted(r[0] for r in conn.execute("SELECT value FROM meta WHERE substr(key, 1, 6) = 'alias:'"))
+
+
+@pytest.mark.parametrize("with_rows", [True, False])
+def test_clearing_forgets_every_number_and_uuid_pair(with_rows):
+    if with_rows:
+        store.save_message(message("x"), OWN)
+    store.save_alias(ALICE, UUID)
+    store.clear_store()
+    assert aliases() == []
+
+
+@pytest.mark.parametrize("with_rows", [True, False])
+@pytest.mark.parametrize("name", [ALICE, UUID])
+def test_deleting_a_conversation_forgets_only_that_contacts_pair(with_rows, name):
+    if with_rows:
+        store.save_message(message("x", sender=name, group=None), OWN)
+    store.save_alias(ALICE, UUID)
+    store.save_alias(OTHER, OTHER_UUID)
+    store.delete_conversation_messages(name, OWN)
+    assert aliases() == [OTHER]
+
+
+# ── files need a certain conversation too ────────────────────────────────────
+
+@pytest.mark.parametrize("certain", [True, False])
+def test_files_need_the_recipient_to_be_certain_as_well_as_the_sender(certain):
+    store.save_message(message("same text", sender=OWN, recipient=UUID, group=None), OWN)
+    if certain:
+        store.save_alias(ALICE, UUID)
+    photo = Attachment(content_type="image/jpeg", filename="p.jpg", local_path="/a/p.jpg")
+    store.save_message(message("same text", sender=OWN, recipient=ALICE, group=None, attachments=[photo]), OWN)
+    (row,) = rows()
+    assert len(row.attachments) == (1 if certain else 0)
+
+
+# ── the set-aside file has its own lock ──────────────────────────────────────
+
+@pytest.mark.parametrize("delete", [
+    lambda: store.clear_store(),
+    lambda: store.delete_conversation_messages(ALICE, OWN),
+    lambda: store.prune_old_messages(days=1),
+], ids=["clear", "conversation", "prune"])
+def test_deleting_waits_for_whoever_holds_the_set_aside_file(delete):
+    set_aside(incoming("old"))
+    store.save_message(message("x", group=None), OWN)
+    done = threading.Event()
+    with store.failed_envelopes_lock():
+        thread = threading.Thread(target=lambda: (delete(), done.set()))
+        thread.start()
+        assert not done.wait(0.3)
+    assert done.wait(10)
+    thread.join()

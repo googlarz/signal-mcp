@@ -265,37 +265,22 @@ def test_a_delete_during_a_replay_is_not_undone_by_it(client, monkeypatch):
     assert stored() == [] and not config.FAILED_ENVELOPES_FILE.exists()
 
 
-def test_after_a_delete_the_replay_stops_and_leaves_a_new_file_alone(client, monkeypatch):
-    client._handle_envelope(envelope(500, "stored before"))
-    set_aside(json.dumps(envelope(1000, "one")), json.dumps(envelope(2000, "two")))
-    real, entered = store.write_lock, []
-
-    @contextlib.contextmanager
-    def write_lock():
-        entered.append(1)
-        if len(entered) == 2:
-            store.clear_store()
-            set_aside("sidelined after the delete")
-        with real():
-            yield
-
-    monkeypatch.setattr(store, "write_lock", write_lock)
-    client._replay_failed()
-    assert stored() == []
-    assert config.FAILED_ENVELOPES_FILE.read_text() == "sidelined after the delete\n"
-
-
-def test_a_line_added_during_the_replay_is_kept(client, monkeypatch):
+def test_an_envelope_set_aside_during_a_replay_waits_for_it_and_is_kept(client, monkeypatch):
     set_aside(json.dumps(envelope(1000, "one")), "broken")
-    real = client._apply_envelope
+    real, threads = client._apply_envelope, []
 
     def apply(data):
-        with config.FAILED_ENVELOPES_FILE.open("a") as f:
-            f.write("added meanwhile\n")
+        if not threads:
+            threads.append(threading.Thread(target=client_mod._keep_failed_envelope,
+                                            args=("added meanwhile", OSError())))
+            threads[0].start()
+            threads[0].join(0.3)
+            assert threads[0].is_alive()
         return real(data)
 
     monkeypatch.setattr(client, "_apply_envelope", apply)
-    client._replay_failed()
+    assert [m.body for m in client._replay_failed()] == ["one"]
+    threads[0].join(10)
     assert config.FAILED_ENVELOPES_FILE.read_text() == "broken\nadded meanwhile\n"
 
 
@@ -377,6 +362,26 @@ def test_an_original_set_aside_does_not_undo_a_later_edit(client, monkeypatch, s
     client._handle_envelope(edit(1000, 3000, "v2"))
     client._replay_failed()
     assert only_message().body == "v2"
+
+
+def test_a_delete_waits_with_its_message_while_that_cannot_be_processed(client, monkeypatch):
+    sideline(monkeypatch, client, envelope(1000, "one"))
+    client._handle_envelope(remote_delete(1000))
+    with monkeypatch.context() as patch:
+        real = client._apply_envelope
+        patch.setattr(client, "_apply_envelope",
+                      lambda data: real(data) if "remoteDelete" in data["envelope"]["dataMessage"] else 1 / 0)
+        client._replay_failed()
+    client._replay_failed()
+    assert only_message().extras.get("remote_deleted") is True
+    assert not config.FAILED_ENVELOPES_FILE.exists()
+
+
+def test_a_delete_of_a_message_that_is_not_set_aside_is_not_kept(client, monkeypatch):
+    sideline(monkeypatch, client, envelope(1000, "one"))
+    client._handle_envelope(envelope(7000, "other"))
+    client._handle_envelope(remote_delete(7000))
+    assert len(config.FAILED_ENVELOPES_FILE.read_text().splitlines()) == 1
 
 
 # ── the RPC permit is free while the daemon is recovered ─────────────────────
