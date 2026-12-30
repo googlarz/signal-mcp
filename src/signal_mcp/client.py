@@ -790,6 +790,7 @@ _AUTO_RECEIVE = (
     "to the `signal-cli daemon` command in its service file."
 )
 _NOT_RUNNING = "signal-cli daemon not running. Run: signal-mcp daemon"
+_STILL_PENDING = "The signal-cli daemon is not reachable: not sent, still pending. Run: signal-mcp daemon"
 _LOCK_WAIT: float = 35.0          # how long a daemon start or stop waits for the account lock
 
 
@@ -2784,6 +2785,7 @@ class SignalClient:
         ids: send only these among the due pending jobs (an empty list sends nothing).
         Each job is claimed before sending, so concurrent runs never send it twice. A job
         left claimed by a process that died is reported as failed and never resent.
+        No daemon is started here: while none is reachable, due jobs are reported as "pending".
         """
         from datetime import datetime as _dt
         from . import store as _store
@@ -2796,7 +2798,12 @@ class SignalClient:
         else:
             wanted = set(ids)
             due = [job for job in due if job["id"] in wanted]
+        # asked before claiming, so a job is only ever claimed when it can go out
+        reachable = not due or await self._daemon_alive()
         for job in due:
+            if not reachable:
+                results.append({"id": job["id"], "status": "pending", "error": _STILL_PENDING})
+                continue
             try:
                 if not await asyncio.to_thread(_store.claim_scheduled_message, job["id"]):
                     continue  # another process took it, or it was cancelled meanwhile
@@ -2809,11 +2816,19 @@ class SignalClient:
                 if job["group_id"] and job["recipient"]:  # rows from before this was refused
                     raise SignalError("Scheduled with both recipient and group_id; give one, not both. "
                                       "Nothing was sent.")
-                await self.ensure_daemon()
-                if job["group_id"]:
-                    result = await self.send_group_message(job["group_id"], job["message"])
-                else:
-                    result = await self.send_message(job["recipient"], job["message"])
+                with _no_daemon_start():
+                    if job["group_id"]:
+                        result = await self.send_group_message(job["group_id"], job["message"])
+                    else:
+                        result = await self.send_message(job["recipient"], job["message"])
+            except DaemonUnreachableError:  # it never left: the job can safely be tried again
+                reachable = False
+                try:
+                    await asyncio.to_thread(_store.release_scheduled_claim, job["id"])
+                except Exception as release_error:  # stays claimed; the stale-claim sweep reports it
+                    logger.error("scheduled message %s could not be released: %s", job["id"], release_error)
+                results.append({"id": job["id"], "status": "pending", "error": _STILL_PENDING})
+                continue
             except Exception as e:
                 try:
                     await asyncio.to_thread(_store.mark_scheduled_failed, job["id"], str(e))

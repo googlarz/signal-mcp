@@ -1212,7 +1212,7 @@ async def test_process_scheduled_messages_routes_sends_and_records_outcomes(clie
     future_id = _store_mod.add_scheduled_message("later", datetime.now() + timedelta(days=1),
                                                  recipient="+15555555555")
 
-    monkeypatch.setattr(client, "ensure_daemon", AsyncMock())
+    monkeypatch.setattr(client, "_daemon_alive", AsyncMock(return_value=True))
 
     async def fake_send(recipient, message):
         if recipient == "+16666666666":

@@ -1034,6 +1034,14 @@ def claim_scheduled_message(row_id: int) -> bool:
         return cur.rowcount == 1
 
 
+def release_scheduled_claim(row_id: int) -> None:
+    """Give a claimed job back (sending -> pending). Only for a send that never left this machine."""
+    init_db()
+    with _db() as conn:
+        conn.execute("UPDATE scheduled_messages SET status = 'pending', claimed_at = NULL"
+                     " WHERE id = ? AND status = 'sending'", (row_id,))
+
+
 def fail_stale_scheduled_claims(skip_ids=()) -> list[dict]:
     """Mark jobs whose sender died mid-send as failed. Returns [{"id", "error"}] for them.
 

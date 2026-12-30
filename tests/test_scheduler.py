@@ -5,12 +5,14 @@ import time
 from datetime import datetime, timedelta
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import httpx
 import pytest
 from click.testing import CliRunner
 
+import signal_mcp.client as client_mod
 import signal_mcp.store as _store_mod
 from signal_mcp.cli import cli
-from signal_mcp.client import SignalClient, SignalError
+from signal_mcp.client import DaemonUnreachableError, SignalClient, SignalError
 from signal_mcp.models import SendResult
 
 
@@ -28,7 +30,8 @@ def isolated_store(tmp_path, monkeypatch):
 @pytest.fixture
 def client(monkeypatch):
     c = SignalClient(account="+10000000000")
-    monkeypatch.setattr(c, "ensure_daemon", AsyncMock())
+    monkeypatch.setattr(c, "ensure_daemon", AsyncMock(side_effect=AssertionError("the scheduler starts no daemon")))
+    monkeypatch.setattr(c, "_daemon_alive", AsyncMock(return_value=True))
     monkeypatch.setattr(c, "send_message", AsyncMock(
         return_value=SendResult(timestamp=111, recipient="+15555555555", success=True)))
     return c
@@ -400,3 +403,62 @@ def test_install_service_passes_send_scheduled_only_when_asked(
     written = (plist if system == "Darwin" else unit).read_text()
     assert "--watch" in written
     assert ("--send-scheduled" in written) is expected
+
+
+# ── an unreachable daemon is not a failed message ────────────────────────────
+
+async def test_due_jobs_stay_pending_while_the_daemon_is_unreachable(client):
+    first, second = _due("a"), _due("b")
+    client._daemon_alive.return_value = False
+    results = await client.process_scheduled_messages()
+    assert [(r["id"], r["status"]) for r in results] == [(first, "pending"), (second, "pending")]
+    assert all("not reachable" in r["error"] for r in results)
+    assert _row(first)["status"] == _row(second)["status"] == "pending"
+    client.send_message.assert_not_called()
+
+    client._daemon_alive.return_value = True
+    assert [r["status"] for r in await client.process_scheduled_messages()] == ["sent", "sent"]
+
+
+async def test_a_daemon_that_goes_away_after_the_claim_releases_the_job(client):
+    first, second = _due("a"), _due("b")
+    client.send_message.side_effect = DaemonUnreachableError("signal-cli daemon not running")
+    results = await client.process_scheduled_messages()
+    assert [r["status"] for r in results] == ["pending", "pending"]
+    client.send_message.assert_awaited_once()  # no point in trying the next one
+    assert _row(first)["status"] == _row(second)["status"] == "pending"
+    assert _row(first)["claimed_at"] is None
+
+
+async def test_a_connection_that_breaks_mid_send_still_fails_for_good(client):
+    job = _due()
+    client.send_message.side_effect = SignalError("The connection to signal-cli broke during 'send'")
+    assert [r["status"] for r in await client.process_scheduled_messages()] == ["failed"]
+    assert _row(job)["status"] == "failed"
+
+
+async def test_a_real_send_with_nothing_listening_starts_no_daemon(monkeypatch):
+    client = SignalClient(account="+10000000000")
+    monkeypatch.setattr(client_mod, "_daemon_last_ok_at", 0.0)
+    monkeypatch.setattr(client, "_daemon_alive", AsyncMock(return_value=True))  # gone right after the check
+    start = AsyncMock()
+    monkeypatch.setattr(client, "_start_daemon", start)
+    monkeypatch.setattr(client._http, "post", AsyncMock(side_effect=httpx.ConnectError("refused")))
+    job = _due()
+    assert [r["status"] for r in await client.process_scheduled_messages()] == ["pending"]
+    assert _row(job)["status"] == "pending"
+    start.assert_not_called()
+
+
+def test_only_a_claimed_job_can_be_released():
+    job = _due()
+    _store_mod.claim_scheduled_message(job)
+    _store_mod.mark_scheduled_sent(job)
+    _store_mod.release_scheduled_claim(job)
+    assert _row(job)["status"] == "sent"
+
+
+def test_run_scheduled_says_pending_not_failed():
+    job = _due()
+    result = CliRunner().invoke(cli, ["run-scheduled"])  # conftest: nothing listens on the daemon port
+    assert result.exit_code == 0 and f"Pending id={job}" in result.output and "Failed" not in result.output

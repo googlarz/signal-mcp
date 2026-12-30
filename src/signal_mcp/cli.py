@@ -94,6 +94,8 @@ class _WatchScheduler:
                 note = " (delivery not confirmed)" if r.get("delivery_confirmed") is False else ""
                 self._log(f"sent scheduled message id={r['id']}{note}"
                           + (f" ({r['warning']})" if r.get("warning") else ""))
+            elif r["status"] == "pending":
+                self._hold(r["error"])
             else:
                 self._log(f"scheduled message id={r['id']} failed: {r['error']}")
 
@@ -1328,6 +1330,8 @@ def run_scheduled():
                     click.echo(f"  Sent  id={r['id']} ({when})")
                     if r.get("warning"):
                         click.echo(f"        Warning: {r['warning']}", err=True)
+                elif r["status"] == "pending":
+                    click.echo(f"  Pending id={r['id']}: {r['error']}", err=True)
                 else:
                     click.echo(f"  Failed id={r['id']}: {r['error']}", err=True)
     try:
