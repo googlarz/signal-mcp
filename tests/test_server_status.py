@@ -59,7 +59,7 @@ async def test_status_works_with_daemon_down_and_empty_store():
         "installed": True, "running": False, "pids": [],
         "receive_lock_held": False, "desktop_import_lock_held": False,
     }
-    assert data["flags"] == {"readonly": False, "confirm_sends": False, "no_admin_tools": False}
+    assert data["flags"] == {"readonly": False, "confirm_sends": False, "no_admin_tools": False, "admin_tools": False}
 
 
 async def test_status_reports_live_state(monkeypatch, client, tmp_path):

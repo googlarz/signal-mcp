@@ -66,13 +66,36 @@ _READ_ONLY_TOOLS = {
 
 _READONLY = os.environ.get("SIGNAL_MCP_READONLY", "").lower() in ("1", "true", "yes")
 
-# SIGNAL_MCP_NO_ADMIN_TOOLS=1: hide and reject the tools that change who controls the account
-# or where messages go. Off by default.
+# The tools that change who controls the account or where messages go. Hidden and rejected unless
+# SIGNAL_MCP_ADMIN_TOOLS=1; even then each call needs the human's approval. SIGNAL_MCP_NO_ADMIN_TOOLS=1
+# switches them off whatever the other says.
+_ADMIN_TOOLS_ENABLED = os.environ.get("SIGNAL_MCP_ADMIN_TOOLS", "").lower() in ("1", "true", "yes")
 _NO_ADMIN_TOOLS = os.environ.get("SIGNAL_MCP_NO_ADMIN_TOOLS", "").lower() in ("1", "true", "yes")
 _ADMIN_TOOLS = {
     "add_device", "remove_device", "start_change_number", "finish_change_number", "set_pin",
     "remove_pin", "trust_identity", "set_webhook",
 }
+# What a human runs instead when this server cannot ask them. ACCOUNT is their own number; signal-cli
+# needs the daemon stopped (`signal-mcp stop`) to use the account.
+_ADMIN_BY_HAND = {
+    "add_device": "`signal-cli -a ACCOUNT addDevice --uri URI`",
+    "remove_device": "`signal-cli -a ACCOUNT removeDevice -d DEVICE_ID`",
+    "start_change_number": "`signal-cli -a ACCOUNT startChangeNumber NEW_NUMBER`",
+    "finish_change_number": "`signal-cli -a ACCOUNT finishChangeNumber NEW_NUMBER -v CODE`",
+    "set_pin": "`signal-cli -a ACCOUNT setPin PIN`",
+    "remove_pin": "`signal-cli -a ACCOUNT removePin`",
+    "trust_identity": "`signal-cli -a ACCOUNT trust NUMBER -v SAFETY_NUMBER`",
+    "set_webhook": "`signal-mcp set-webhook URL`",
+}
+
+
+def _admin_off() -> str | None:
+    """Why the account-control tools are off, else None."""
+    if _NO_ADMIN_TOOLS:
+        return "SIGNAL_MCP_NO_ADMIN_TOOLS is set"
+    if not _ADMIN_TOOLS_ENABLED:
+        return "SIGNAL_MCP_ADMIN_TOOLS is not set to 1"
+    return None
 
 # SIGNAL_MCP_CONFIRM_SENDS=1: tools that deliver content to other people (messages, group and
 # profile text, a webhook, a public sticker pack) first ask the human outside the model: through MCP
@@ -1417,7 +1440,8 @@ TOOLS = [
             "fingerprint, safetyNumber, scannableSafetyNumber, trustLevel and addedTimestamp (epoch ms). trustLevel is "
             "TRUSTED_VERIFIED (manually verified), TRUSTED_UNVERIFIED (trusted on first use) or UNTRUSTED (key changed; "
             "sending is blocked until re-trusted). Use it when Signal reports 'safety number changed' or before "
-            "trust_identity; it does not change trust itself."
+            "trust_identity (available only if the server was started with SIGNAL_MCP_ADMIN_TOOLS=1); it does "
+            "not change trust itself."
         ),
         inputSchema={
             "type": "object",
@@ -1944,6 +1968,8 @@ def _finished(tool: Tool) -> Tool:
     update: dict = {"annotations": annotations_for(tool.name)}
     if tool.name in _MESSAGE_TOOLS:
         update["description"] = tool.description + " Null and empty message fields are omitted."
+    if tool.name in _ADMIN_TOOLS:
+        update["description"] = tool.description + " The user is asked to approve every call."
     return tool.model_copy(update=update)
 
 
@@ -1956,7 +1982,7 @@ async def _list_tools(ctx: ServerRequestContext, params: RequestParams) -> ListT
     tools = TOOLS
     if _READONLY:
         tools = [t for t in tools if t.name in _READ_ONLY_TOOLS]
-    if _NO_ADMIN_TOOLS:
+    if _admin_off():
         tools = [t for t in tools if t.name not in _ADMIN_TOOLS]
     return ListToolsResult(tools=tools)
 
@@ -2211,6 +2237,33 @@ def _resets_session(name: str, arguments: dict) -> bool:
     return name == "send_message" and arguments.get("end_session") is True and arguments.get("message") == ""
 
 
+def _admin_lines(name: str, arguments: dict) -> list[str]:
+    """What an account-control call really does, then every argument it was given."""
+    effect = {
+        "add_device": "This links a new device that will read your messages and can send as you.",
+        "remove_device": "This unlinks a device from your Signal account.",
+        "start_change_number": "This starts to move your Signal account to another phone number; "
+                               "a verification code is sent to it.",
+        "finish_change_number": "This moves your Signal account to another phone number.",
+        "set_pin": "This sets your registration lock PIN, needed to register your number again. "
+                   "If you do not know it, you can be locked out.",
+        "remove_pin": "This removes the registration lock: your number can be registered again without a PIN.",
+        "trust_identity": "A safety number changed. Trusting it lets messages be sent to whoever now "
+                          "holds that key, which can be an impostor.",
+    }[name]
+    lines = [effect]
+    if name == "trust_identity" and not arguments.get("safety_number"):
+        lines.append("No safety number was given: every key currently known for this contact is trusted "
+                     "without verification.")
+    rendered = {
+        key: [f"{key}: {_named(value)}"] if key == "number" and value else _argument_lines(key, value)
+        for key, value in arguments.items()
+    }
+    for key in sorted(rendered, key=lambda k: _preview_rank(k, rendered[k])):
+        lines += rendered[key]
+    return lines
+
+
 def _send_summary(
     name: str, arguments: dict, due: list[dict] | None = None, pack: list | None = None,
 ) -> list[str] | None:
@@ -2218,6 +2271,8 @@ def _send_summary(
 
     None means the call cannot be shown honestly (no destination, or nothing to send)."""
     lines = [f"Tool: {name}"]
+    if name in _ADMIN_TOOLS and name != "set_webhook":
+        return lines + _admin_lines(name, arguments)
     if name == "upload_sticker_pack":
         if not arguments.get("path"):
             return None
@@ -2504,8 +2559,10 @@ async def _confirm_send(
     elicits = session is not None and session.check_client_capability(caps)
     # the dialog is only for a client that cannot ask, never a second chance after one that did
     if not elicits and (session is None or not _mac_dialog.available()):
+        why = ("This account-control tool always needs your approval" if name in _ADMIN_TOOLS
+               else "SIGNAL_MCP_CONFIRM_SENDS is on")
         return (
-            "SIGNAL_MCP_CONFIRM_SENDS is on, but this MCP client cannot ask you for approval "
+            f"{why}, but this MCP client cannot ask you for approval "
             "(no elicitation support), so nothing was sent or changed."
         )
     started = _mac_dialog.clock()
@@ -2554,8 +2611,9 @@ async def call_tool(
     if _READONLY and name not in _READ_ONLY_TOOLS:
         return _err("This server is running in read-only mode (SIGNAL_MCP_READONLY).")
 
-    if _NO_ADMIN_TOOLS and name in _ADMIN_TOOLS:
-        return _err("This tool is disabled on this server (SIGNAL_MCP_NO_ADMIN_TOOLS).")
+    if name in _ADMIN_TOOLS and (reason := _admin_off()):
+        return _err(f"This tool is disabled on this server: {reason}. To do it yourself in a terminal: "
+                    f"{_ADMIN_BY_HAND[name]}.")
 
     if problem := _bad_arguments(name, arguments):
         return _err(problem)
@@ -2643,7 +2701,7 @@ async def call_tool(
 
     # Ask the human, if configured, only about calls that are otherwise valid.
     approved_ids: list[int] | None = None
-    if _CONFIRM_SENDS and name in _CONFIRM_TOOLS:
+    if name in _ADMIN_TOOLS or (_CONFIRM_SENDS and name in _CONFIRM_TOOLS):
         due = None
         if name == "run_scheduled_messages":
             due = _store.get_pending_scheduled()
@@ -2659,6 +2717,8 @@ async def call_tool(
         if isinstance(verdict, InputRequiredResult):
             return verdict
         if verdict:
+            if name in _ADMIN_TOOLS and not verdict.startswith("You did not approve"):
+                verdict += f" To do it yourself in a terminal: {_ADMIN_BY_HAND[name]}."
             return _err(verdict)
         if due is not None:
             approved_ids = [job["id"] for job in due]
@@ -3306,7 +3366,11 @@ async def call_tool(
             return _err(f"Unknown tool: {name}")
 
     except SignalError as e:
-        return _err(str(e))
+        message = str(e)
+        if "trust_identity" in message and (reason := _admin_off()):
+            message += (f" (trust_identity is disabled on this server: {reason}. To do it yourself in a "
+                        f"terminal: {_ADMIN_BY_HAND['trust_identity']}.)")
+        return _err(message)
     except Exception as e:
         return _err(f"Unexpected error: {e}")
 
@@ -3346,7 +3410,8 @@ async def _status(client: SignalClient) -> dict:
         },
         "newest_stored_at": _store.get_stats()["newest"],
         "pending_scheduled": sum(job["status"] == "pending" for job in _store.list_scheduled_messages()),
-        "flags": {"readonly": _READONLY, "confirm_sends": _CONFIRM_SENDS, "no_admin_tools": _NO_ADMIN_TOOLS},
+        "flags": {"readonly": _READONLY, "confirm_sends": _CONFIRM_SENDS, "no_admin_tools": _NO_ADMIN_TOOLS,
+                  "admin_tools": _admin_off() is None},
     }
 
 

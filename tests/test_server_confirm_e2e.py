@@ -31,6 +31,7 @@ def fake(monkeypatch, tmp_path):
     monkeypatch.setattr(client_mod, "_contact_cache", {})
     monkeypatch.setattr(client_mod, "_group_cache", {})
     monkeypatch.setattr(server, "_CONFIRM_SENDS", True)
+    monkeypatch.setattr(server, "_ADMIN_TOOLS_ENABLED", True)  # set_webhook is an account-control tool
     server._pending_approvals.clear()
     client = client_mod.SignalClient(account="+10000000000")
     client.ensure_daemon = AsyncMock()
