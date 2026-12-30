@@ -304,6 +304,32 @@ def test_a_delete_that_removes_rows_drops_only_the_set_aside_envelopes_it_covers
     assert config.FAILED_ENVELOPES_FILE.read_text() == json.dumps(recent) + "\n"
 
 
+def cut(ts, **extra):
+    """A set-aside line cut off inside the message text."""
+    envelope_ = {"source": "+15550000002", "timestamp": ts, **extra, "dataMessage": {"message": "secret text"}}
+    return json.dumps({"envelope": envelope_})[:-8]
+
+
+@pytest.mark.parametrize("rows", [True, False], ids=["with-rows", "no-rows"])
+def test_a_conversation_delete_drops_cut_off_lines_unless_they_name_another_group(client, rows):
+    if rows:
+        client._handle_envelope(envelope(500, "stored"))
+    other_group = '{"envelope": {"dataMessage": {"groupInfo": {"groupId": "b3RoZXI="}, "message": "sec'
+    set_aside(cut(1000), '{"envelope": {"sou', other_group)
+    store.delete_conversation_messages(ALICE, OWN)
+    assert config.FAILED_ENVELOPES_FILE.read_text() == other_group + "\n"
+
+
+@pytest.mark.parametrize("rows", [True, False], ids=["with-rows", "no-rows"])
+def test_a_prune_drops_cut_off_lines_that_are_old_or_undated(client, rows):
+    if rows:
+        client._handle_envelope(envelope(500, "stored"))
+    recent = cut(int(time.time() * 1000))
+    set_aside(cut(1000), '{"envelope": {"sou', recent)
+    store.prune_old_messages(days=30)
+    assert config.FAILED_ENVELOPES_FILE.read_text() == recent + "\n"
+
+
 async def test_the_lock_is_kept_until_a_cancelled_replay_has_ended(client, monkeypatch):
     set_aside(json.dumps(envelope(1000, "one")))
     Daemon(monkeypatch, client).release.set()

@@ -317,24 +317,34 @@ def _envelope_of(line: bytes) -> tuple[dict, dict]:
 
 
 def _in_conversation(line: bytes, recipient: str, own_number: str) -> bool:
-    """Whether a set-aside line belongs to what deleting *recipient* covers (see _conversation_where)."""
+    """Whether a set-aside line belongs to what deleting *recipient* covers (see _conversation_where).
+    One holding a message whose conversation can't be told counts: better dropped than kept."""
     try:
         data, message = _envelope_of(line)
         if group := (message.get("groupInfo") or {}).get("groupId"):
             return group == recipient
-        if "syncMessage" in data:
-            return recipient in [message.get(k) for k in ("destination", "destinationNumber", "destinationUuid")]
-        return recipient != own_number and recipient in [data.get(k) for k in ("source", "sourceNumber", "sourceUuid")]
-    except (ValueError, AttributeError):  # cut off: go by whether it names them
-        return recipient.encode() in line
+        sync = "syncMessage" in data
+        source, keys = ((message, ("destination", "destinationNumber", "destinationUuid")) if sync
+                        else (data, ("source", "sourceNumber", "sourceUuid")))
+        names = [name for key in keys if (name := source.get(key))]
+        if not names:
+            return bool(message)
+        return (sync or recipient != own_number) and recipient in names
+    except (ValueError, AttributeError):  # cut off: only a group it names can rule it out
+        group = re.search(rb'"groupId"\s*:\s*"([^"]*)"', line)
+        return not group or group[1] == recipient.encode()
 
 
 def _older_than(line: bytes, cutoff_ms: int) -> bool:
+    """Whether a prune covers a set-aside line; one holding a message of unknown age counts."""
     try:
         data, message = _envelope_of(line)
-        return (message.get("timestamp") or data.get("timestamp")) < cutoff_ms
-    except (ValueError, AttributeError, TypeError):
-        return False  # its age can't be told
+        if timestamp := message.get("timestamp") or data.get("timestamp"):
+            return timestamp < cutoff_ms
+        return bool(message)
+    except (ValueError, AttributeError, TypeError):  # cut off
+        timestamp = re.search(rb'"timestamp"\s*:\s*(\d+)', line)
+        return not timestamp or int(timestamp[1]) < cutoff_ms
 
 
 def _drop_set_aside(covered) -> None:
