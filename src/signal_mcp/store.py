@@ -30,14 +30,18 @@ _BUSY_ATTEMPTS = 40
 _BUSY_PAUSE = 0.05
 
 
+def is_busy(error: Exception) -> bool:
+    """Whether *error* is another process holding the database, so trying again can help."""
+    return isinstance(error, sqlite3.OperationalError) and ("locked" in str(error) or "busy" in str(error))
+
+
 def _retry_busy(action):
     """Run *action*, again (a bounded number of times) while another process holds the database."""
     for attempt in range(_BUSY_ATTEMPTS):
         try:
             return action()
         except sqlite3.OperationalError as e:
-            busy = "locked" in str(e) or "busy" in str(e)
-            if not busy or attempt == _BUSY_ATTEMPTS - 1:
+            if not is_busy(e) or attempt == _BUSY_ATTEMPTS - 1:
                 raise
             time.sleep(_BUSY_PAUSE)
 
@@ -273,7 +277,8 @@ def _remove_side_copies() -> None:
     """Message text kept outside the database must not outlive what the user deletes: the copy
     made before the merge, and the envelopes that could not be processed."""
     path = _backup_path()
-    for file in (path, path.with_name(path.name + ".tmp"), _config.FAILED_ENVELOPES_FILE):
+    failed = _config.FAILED_ENVELOPES_FILE
+    for file in (path, path.with_name(path.name + ".tmp"), failed, failed.with_name(failed.name + ".tmp")):
         file.unlink(missing_ok=True)
 
 

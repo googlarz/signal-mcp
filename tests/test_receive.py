@@ -117,7 +117,7 @@ async def test_with_a_daemon_it_is_asked_and_no_process_is_spawned(client, monke
 
     async def rpc(method, params, timeout, restart):
         assert (method, restart, config.account_lock_held()) == ("receive", False, True)
-        assert params == {"timeout": 3, "maxMessages": 100} and timeout > 3
+        assert params == {"timeout": 3, "maxMessages": 100} and timeout is None
         return [envelope(1000, "one")]
 
     monkeypatch.setattr(client, "_rpc", rpc)

@@ -788,6 +788,7 @@ name = "signal-mcp"
 version = "1.45.0"
 source = { editable = "." }
 dependencies = [
+    { name = "anyio" },
     { name = "click" },
     { name = "cryptography" },
     { name = "httpx" },
@@ -806,6 +807,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "anyio", specifier = ">=4" },
     { name = "click", specifier = ">=8.3.3" },
     { name = "cryptography", specifier = ">=47.0.0" },
     { name = "httpx", specifier = ">=0.28.1" },
