@@ -56,6 +56,7 @@ def isolate_live_service_state(monkeypatch, tmp_path_factory):
     monkeypatch.setattr(_config, "DAEMON_ERR_FILE", state / "daemon.err")
     monkeypatch.setattr(_config, "WEBHOOK_CONFIG_FILE", state / "webhook.json")
     monkeypatch.setattr(_config, "STAGING_DIR", state / "staging")
+    monkeypatch.setattr(_config, "FAILED_ENVELOPES_FILE", state / "failed-envelopes.jsonl")
     monkeypatch.setattr(_config, "ACCOUNT_LOCK_FILE", state / "account.lock")
     monkeypatch.setattr(_config, "RECEIVE_LOCK_FILE", state / "account.lock")
     monkeypatch.setattr(_desktop, "DESKTOP_IMPORT_LOCK_FILE", state / "desktop-import.lock")

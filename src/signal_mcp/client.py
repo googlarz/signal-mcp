@@ -5,6 +5,7 @@ import base64
 import contextlib
 import io
 import itertools
+import json
 import logging
 import os
 import re
@@ -777,6 +778,7 @@ async def _kill_process_tree(proc) -> None:
 
 
 _RECEIVE_GRACE: float = 30.0      # seconds `signal-cli receive` may overrun its own --timeout
+_FAILED_ENVELOPES_CAP = 5 * 1024 * 1024
 _LOCK_WAIT: float = 35.0          # how long a daemon start or stop waits for the account lock
 
 
@@ -803,6 +805,30 @@ async def _account_lock(wait: float, until=None):
         yield True
     finally:
         lock.__exit__(None, None, None)
+
+
+def _keep_failed_envelope(raw: str, why: Exception) -> None:
+    """Append an envelope that could not be processed to the owner-only file, up to its cap.
+
+    signal-cli has already taken it off the server, so this is the only copy. Nothing of its
+    content goes into the log.
+    """
+    path = _config.FAILED_ENVELOPES_FILE
+    line = (raw.rstrip("\n") + "\n").encode()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        if (path.stat().st_size if path.exists() else 0) + len(line) > _FAILED_ENVELOPES_CAP:
+            logger.error("could not process an incoming envelope (%s), and %s is full: it is lost",
+                         type(why).__name__, path)
+            return
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.write(fd, line)
+        finally:
+            os.close(fd)
+        logger.error("could not process an incoming envelope (%s); it was kept in %s", type(why).__name__, path)
+    except OSError as e:
+        logger.error("could not process an incoming envelope (%s) or keep it (%s)", type(why).__name__, e)
 
 
 def _busy_message(what: str) -> str:
@@ -1527,35 +1553,61 @@ class SignalClient:
         result = await self._rpc("receive", params, timeout=timeout + 5.0)
         messages = []
         for envelope in result if isinstance(result, list) else []:
-            # Intercept incoming edits: update existing message body rather than saving a new ghost
-            data = envelope.get("envelope", envelope)
-            edit_sender = data.get("source", "") or data.get("sourceNumber", "")
-            dm = data.get("dataMessage") or {}
-            edit = dm.get("editMessage")
-            if not edit:
-                sync_sent = (data.get("syncMessage") or {}).get("sentMessage") or {}
-                edit = sync_sent.get("editMessage")
-                if edit:
-                    edit_sender = self.account  # sync edits originated from us
-            if edit:
-                target_ts = edit.get("targetSentTimestamp")
-                new_body = (edit.get("dataMessage") or {}).get("message", "") or ""
-                if target_ts:
-                    await asyncio.to_thread(
-                        _store.update_message_body, target_ts, new_body, edit_sender or None
-                    )
-                continue
-            if await self._apply_delete(envelope):
-                continue
-
-            msg = self._parse_envelope(envelope)
+            msg = await asyncio.to_thread(self._handle_envelope, envelope)
             if msg:
-                if not msg.receipt_type:
-                    await asyncio.to_thread(_store.save_message, msg, self.account)
                 messages.append(msg)
         return messages
 
-    async def _apply_delete(self, envelope: dict) -> bool:
+    def _handle_envelope(self, envelope: dict) -> Message | None:
+        """Apply one received envelope to the store; every receive path goes through here.
+
+        Returns the message if it is new (or a receipt), else None. Never raises: an envelope
+        that can't be processed is kept aside and the batch goes on.
+        """
+        try:
+            data = envelope.get("envelope", envelope)
+            sent = (data.get("syncMessage") or {}).get("sentMessage") or {}
+            edit = (data.get("editMessage") or (data.get("dataMessage") or {}).get("editMessage")
+                    or sent.get("editMessage"))
+            if edit:
+                return self._apply_edit(data, edit, sent if sent.get("editMessage") else None)
+            if self._apply_delete(envelope):
+                return None
+            msg = self._parse_envelope(envelope)
+            if msg and not msg.receipt_type and not _store.save_message(msg, self.account):
+                return None
+            return msg
+        except Exception as e:
+            _keep_failed_envelope(json.dumps(envelope), e)
+            return None
+
+    def _apply_edit(self, data: dict, edit: dict, sync: dict | None) -> Message | None:
+        """Change the stored body of the edited message; store the edit itself if we never had it.
+
+        sync: the sentMessage, for an edit we made on another device.
+        """
+        target = edit.get("targetSentTimestamp")
+        new = edit.get("dataMessage") or {}
+        if not target:
+            return None
+        authors = ([self.account] if sync
+                   else [data.get("source"), data.get("sourceNumber"), data.get("sourceUuid")])
+        if _store.update_message_body(target, new.get("message") or "", authors):
+            return None
+        original = {**new, "timestamp": target}
+        if sync:
+            original |= {k: sync[k] for k in ("destination", "destinationNumber") if k in sync}
+            envelope = {"timestamp": target, "syncMessage": {"sentMessage": original}}
+        else:
+            envelope = {k: data[k] for k in ("source", "sourceNumber") if k in data}
+            envelope |= {"timestamp": target, "dataMessage": original}
+        msg = self._parse_envelope(envelope)
+        if not msg:
+            return None
+        msg.extras["edited"] = True
+        return msg if _store.save_message(msg, self.account) else None
+
+    def _apply_delete(self, envelope: dict) -> bool:
         """Flag the stored target of a remoteDelete/adminDelete. True if envelope was one.
 
         The body is kept: the store is the owner's local archive and a delete-for-everyone
@@ -1569,8 +1621,7 @@ class SignalClient:
             senders = [self.account]
         dm = dm or {}
         if remote := dm.get("remoteDelete"):
-            await asyncio.to_thread(
-                _store.mark_deleted,
+            _store.mark_deleted(
                 # signal-cli 0.14.9 renamed timestamp to targetTimestamp and deprecated the old one
                 remote.get("targetTimestamp") or remote.get("timestamp"),
                 senders,
@@ -1578,8 +1629,7 @@ class SignalClient:
             )
             return True
         if admin := dm.get("adminDelete"):
-            await asyncio.to_thread(
-                _store.mark_deleted,
+            _store.mark_deleted(
                 admin.get("targetSentTimestamp"),
                 [admin.get("targetAuthorNumber"), admin.get("targetAuthorUuid")],
                 {"admin_deleted_by": next((s for s in senders if s), "")},
@@ -1607,8 +1657,6 @@ class SignalClient:
         Stops any running daemon first, then invokes ``signal-cli receive`` as a
         subprocess while holding the account lock.
         """
-        import json as _json
-
         args = ["receive", "--timeout", str(timeout)]
         if max_messages:
             args += ["--max-messages", str(max_messages)]
@@ -1653,21 +1701,21 @@ class SignalClient:
             raise SignalError(f"signal-cli receive failed: {stderr.decode().strip()}")
 
         messages: list[Message] = []
-        for line in stdout.decode().strip().splitlines():
-            if not line.strip():
-                continue
-            try:
-                envelope = _json.loads(line)
-            except _json.JSONDecodeError:
-                continue
-            if await self._apply_delete(envelope):
-                continue
-            msg = self._parse_envelope(envelope)
-            if msg:
-                if not msg.receipt_type:
-                    await asyncio.to_thread(_store.save_message, msg, self.account)
+        for line in stdout.decode(errors="replace").strip().splitlines():
+            if msg := await asyncio.to_thread(self._handle_line, line):
                 messages.append(msg)
         return messages
+
+    def _handle_line(self, line: str) -> Message | None:
+        """One line of `signal-cli -o json receive`."""
+        if not line.strip():
+            return None
+        try:
+            envelope = json.loads(line)
+        except ValueError as e:  # e.g. cut off when signal-cli was killed
+            _keep_failed_envelope(line, e)
+            return None
+        return self._handle_envelope(envelope)
 
     def _parse_envelope(self, envelope: dict) -> Message | None:
         data = envelope.get("envelope", envelope)

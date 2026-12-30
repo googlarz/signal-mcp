@@ -19,6 +19,8 @@ DAEMON_PID_FILE = Path.home() / ".local" / "share" / "signal-mcp" / "daemon.pid"
 # signal-cli's stderr from the last daemon start: may name numbers and contacts, owner-only.
 DAEMON_ERR_FILE = Path.home() / ".local" / "share" / "signal-mcp" / "daemon.err"
 DAEMON_MESSAGES_LOG = Path.home() / ".local" / "share" / "signal-mcp" / "daemon-messages.jsonl"
+# Incoming envelopes that could not be processed, as received: signal-cli won't deliver them again.
+FAILED_ENVELOPES_FILE = Path.home() / ".local" / "share" / "signal-mcp" / "failed-envelopes.jsonl"
 # Held by whoever starts or stops the daemon, or receives: one at a time across all processes.
 ACCOUNT_LOCK_FILE = Path.home() / ".local" / "share" / "signal-mcp" / "account.lock"
 RECEIVE_LOCK_FILE = ACCOUNT_LOCK_FILE  # the name server.py's status still reads it by
