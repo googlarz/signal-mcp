@@ -1,6 +1,7 @@
 """MCP server exposing all Signal tools to Claude."""
 
 import asyncio
+import contextlib
 import csv
 import hashlib
 import hmac
@@ -12,6 +13,7 @@ import secrets
 import stat
 import subprocess
 import sys
+import time
 import unicodedata
 from datetime import datetime
 from pathlib import Path
@@ -2283,6 +2285,95 @@ def _file_state(arguments: dict, extra: list[str] | tuple = ()) -> list[tuple]:
     return state
 
 
+# Approved files are sent from a private copy, so rewriting the original afterwards changes nothing.
+# Sticker pack folders are not copied: they are only compared before and after the question.
+_STAGE_MAX_AGE = 3600  # seconds: a send is over long before; older copies are a killed process's
+
+
+class _FileChanged(Exception):
+    """A file no longer holds what was approved."""
+
+
+def _stage_file(real: str, digest: str | None, made: list[Path]) -> str:
+    """A read-only copy of *real* in a folder of its own, checked to hold the approved bytes."""
+    # the client lets any staged file through, so the original has to pass its rule here
+    _config.validate_send_path(real)
+    binary = getattr(os, "O_BINARY", 0)  # Windows
+    # not blocking and not following a link: the file may have been swapped since it was checked
+    source = os.open(real, os.O_RDONLY | binary | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(source).st_mode):
+            raise ValueError(f"'{real}' is not a file")
+        folder = _config.ensure_staging_dir() / secrets.token_hex(16)
+        folder.mkdir(mode=0o700)
+        made.append(folder)
+        copy = folder / os.path.basename(real)
+        copied = hashlib.sha256()
+        with os.fdopen(os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL | binary, 0o400), "wb") as target:
+            while chunk := os.read(source, 1 << 20):
+                copied.update(chunk)
+                target.write(chunk)
+    finally:
+        os.close(source)
+    if copied.hexdigest() != digest:
+        raise _FileChanged
+    return str(copy)
+
+
+def _stage_arguments(arguments: dict, approved: list[tuple], made: list[Path]) -> dict:
+    """*arguments* with every file replaced by a copy of what was approved; *made* collects the folders."""
+    digests = {real: digest for real, _size, _mtime, digest in approved}
+    copies: dict[str, str] = {}  # one copy per file, so a file named twice is still sent once
+
+    def staged(path):
+        if not path:
+            return path
+        real = os.path.realpath(os.path.expanduser(str(path)))
+        if real not in copies:
+            copies[real] = _stage_file(real, digests.get(real), made)
+        return copies[real]
+
+    def staged_spec(spec):  # contentType[:filename[:previewFile]]
+        parts = str(spec).split(":", 2)
+        return ":".join([*parts[:2], staged(parts[2])]) if len(parts) == 3 else spec
+
+    result = dict(arguments)
+    for key, convert in [*((k, staged) for k in _FILE_LABELS), ("quote_attachments", staged_spec)]:
+        if value := result.get(key):
+            result[key] = [convert(item) for item in value] if isinstance(value, list) else convert(value)
+    return result
+
+
+def _remove_staged(folder: Path) -> None:
+    with contextlib.suppress(OSError):
+        if folder.is_symlink() or not folder.is_dir():
+            folder.unlink()
+            return
+        for copy in folder.iterdir():
+            if not copy.is_symlink():
+                copy.chmod(0o600)  # Windows does not delete a read-only file
+            copy.unlink()
+        folder.rmdir()
+
+
+def _sweep_staging() -> None:
+    """Delete copies left behind by a process that was killed."""
+    with contextlib.suppress(OSError):
+        for entry in _config.STAGING_DIR.iterdir():
+            if time.time() - entry.lstat().st_mtime > _STAGE_MAX_AGE:
+                _remove_staged(entry)
+
+
+def _bound_quote(name: str, arguments: dict) -> dict:
+    """The quoted text the client would look up while sending, looked up now instead: what is shown
+    is what is sent. Empty text stays empty, so nothing that turns up later is quoted."""
+    declared = next(t for t in TOOLS if t.name == name).input_schema.get("properties", {})
+    author, timestamp = arguments.get("quote_author"), arguments.get("quote_timestamp")
+    if "quote_message" not in declared or not (author and timestamp) or arguments.get("quote_message") is not None:
+        return arguments
+    return {**arguments, "quote_message": _stored_body(author, timestamp) or ""}
+
+
 def _resets_session(name: str, arguments: dict) -> bool:
     """send_message with end_session and an empty message: the one form that sends no text."""
     return name == "send_message" and arguments.get("end_session") is True and arguments.get("message") == ""
@@ -2515,15 +2606,6 @@ def _send_summary(
                 if key not in dest_keys and key not in addressing}
     for key in sorted(rendered, key=lambda k: _preview_rank(k, rendered[k])):
         lines += rendered[key]
-    author, timestamp = arguments.get("quote_author"), arguments.get("quote_timestamp")
-    if author and timestamp and arguments.get("quote_message") is None:
-        # the client fills in the quoted text from the store, so it is part of what gets sent
-        try:
-            quoted = _store.get_message_body(timestamp, author)
-        except Exception:
-            quoted = None
-        if quoted:
-            lines.append(f"Quoting (text from the local store): {_indented(quoted)}")
     return lines
 
 
@@ -2743,10 +2825,11 @@ def _confirm_by_retry(
 
 async def _confirm_send(
     ctx: ServerRequestContext | None, name: str, arguments: dict, due: list[dict] | None = None,
-    params: CallToolRequestParams | None = None,
+    params: CallToolRequestParams | None = None, approved: list | None = None,
 ) -> str | InputRequiredResult | None:
     """None when the human approved, an InputRequiredResult when the client has to ask and retry,
-    otherwise the reason the call must not happen."""
+    otherwise the reason the call must not happen. *approved* receives the state of the files the
+    question is about."""
     caps = ClientCapabilities(elicitation=ElicitationCapability(form=FormElicitationCapability()))
     session = getattr(ctx, "session", None)
     elicits = session is not None and session.check_client_capability(caps)
@@ -2762,6 +2845,8 @@ async def _confirm_send(
     try:
         # taken before the preview, compared after the answer
         pack, files = await asyncio.to_thread(_call_files, name, arguments)
+        if approved is not None:
+            approved.extend(files)
         lines = _send_summary(name, arguments, due, pack)
         if lines is None:
             return "This call cannot be summarised for approval, so nothing was sent or changed."
@@ -2897,6 +2982,7 @@ async def call_tool(
 
     # Ask the human, if configured, only about calls that are otherwise valid.
     approved_ids: list[int] | None = None
+    approved_files: list[tuple] = []
     if name in _ADMIN_TOOLS or (_CONFIRM_SENDS and name in _CONFIRM_TOOLS):
         due = None
         if name == "run_scheduled_messages":
@@ -2909,7 +2995,8 @@ async def call_tool(
             return _err(str(e))
         except Exception as e:  # a wrongly typed argument: fail closed, as an error the caller can read
             return _err(f"Invalid arguments ({type(e).__name__}: {e}); nothing was sent or changed.")
-        verdict = await _confirm_send(ctx, name, arguments, due, params)
+        arguments = _bound_quote(name, arguments)
+        verdict = await _confirm_send(ctx, name, arguments, due, params, approved=approved_files)
         if isinstance(verdict, InputRequiredResult):
             return verdict
         if verdict:
@@ -2919,7 +3006,17 @@ async def call_tool(
         if due is not None:
             approved_ids = [job["id"] for job in due]
 
+    staged: list[Path] = []
     try:
+        # at once: from here on the client reads the copies, whatever happens to the originals
+        if approved_files and name != "upload_sticker_pack":
+            try:
+                arguments = await asyncio.to_thread(_stage_arguments, arguments, approved_files, staged)
+            except _FileChanged:
+                return _err(_FILES_CHANGED)
+            except (OSError, ValueError) as e:
+                return _err(f"{e}; nothing was sent or changed.")
+
         if name not in _DAEMON_FREE:
             await client.ensure_daemon()
 
@@ -3582,6 +3679,9 @@ async def call_tool(
         return _err(message)
     except Exception as e:
         return _err(f"Unexpected error: {e}")
+    finally:
+        for folder in staged:
+            _remove_staged(folder)
 
 
 def _watch_pids() -> list[int] | None:
@@ -3674,6 +3774,7 @@ async def serve() -> None:  # pragma: no cover
         print(f"[signal-mcp] ERROR: not starting. {' '.join(_FLAG_ERRORS)}", file=sys.stderr)
         raise SystemExit(2)
     _store.init_db()
+    _sweep_staging()
     try:
         check_signal_cli_version()
         client = get_client()

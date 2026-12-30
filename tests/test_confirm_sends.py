@@ -172,9 +172,9 @@ def test_preview_shows_mentions_and_quote_attachment_files(tmp_path):
 
 def test_preview_shows_quote_text_looked_up_from_the_store(monkeypatch):
     monkeypatch.setattr(store, "get_message_body", lambda ts, author: "original words")
-    out = _preview("send_message", {"recipient": "+49", "message": "re", "quote_author": "+4922",
-                                    "quote_timestamp": 43})
-    assert "original words" in out
+    arguments = {"recipient": "+49", "message": "re", "quote_author": "+4922", "quote_timestamp": 43}
+    out = _preview("send_message", server._bound_quote("send_message", arguments))
+    assert "Quoting: original words" in out
 
 
 def test_multiline_content_cannot_forge_preview_lines():
