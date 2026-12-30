@@ -3,6 +3,7 @@ import asyncio
 import os
 import stat
 import time
+import zipfile
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -351,3 +352,69 @@ async def test_a_late_no_is_still_a_no(monkeypatch, client):
     out = await _call(ctx, "send_message", arguments, request_state=first.request_state,
                       input_responses={"approve": {"action": "decline"}})
     assert out.is_error and "did not approve" in out.content[0].text and not client.sent
+
+
+def _pack(tmp_path) -> tuple[Path, Path]:
+    folder = tmp_path / "allowed" / "pack"
+    folder.mkdir()
+    (folder / "1.png").write_bytes(b"approved sticker")
+    manifest = folder / "manifest.json"
+    manifest.write_text('{"title": "t", "author": "a", "stickers": [{"file": "1.png"}]}')
+    return folder, manifest
+
+
+def _zip(tmp_path) -> Path:
+    path = tmp_path / "allowed" / "pack.zip"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("manifest.json", "{}")
+    return path
+
+
+async def test_a_zip_pack_is_sent_from_a_copy_like_any_file(client, tmp_path):
+    path = _zip(tmp_path)
+    approved = path.read_bytes()
+    client.ensure_daemon = AsyncMock(side_effect=lambda: path.write_bytes(b"swapped"))
+    uploaded = []
+
+    async def rpc(method, params=None):
+        uploaded.append((method, params["path"], Path(params["path"]).read_bytes()))
+        return {"url": "https://signal.art/x"}
+
+    client._rpc = rpc
+    out = await _call(_ctx(), "upload_sticker_pack", {"path": str(path)})
+    assert not out.is_error, out.content[0].text
+    [(method, sent, data)] = uploaded
+    assert data == approved and Path(sent).is_relative_to(config.STAGING_DIR) and sent.endswith("/pack.zip")
+    assert not _staged_left()
+
+
+@pytest.mark.parametrize("change", [
+    lambda folder: (folder / "1.png").write_bytes(b"something else"),
+    lambda folder: (folder / "manifest.json").write_text(
+        '{"title": "secret", "author": "a", "stickers": [{"file": "1.png"}]}'),
+    lambda folder: (folder / "extra.png").write_bytes(b"new"),
+    lambda folder: (folder / "leak").symlink_to(folder.parent.parent / "private"),
+    lambda folder: (folder / "1.png").unlink(),
+], ids=["sticker", "manifest", "new file", "link outside", "removed"])
+async def test_a_manifest_pack_changed_while_the_daemon_starts_is_not_uploaded(client, tmp_path, change):
+    folder, manifest = _pack(tmp_path)
+    client.ensure_daemon = AsyncMock(side_effect=lambda: change(folder))
+    out = await _call(_ctx(), "upload_sticker_pack", {"path": str(manifest)})
+    assert out.is_error and "nothing was sent or changed" in out.content[0].text.lower(), out.content[0].text
+    assert client.sent == []
+
+
+async def test_an_unchanged_manifest_pack_is_uploaded_from_its_folder(client, tmp_path):
+    _, manifest = _pack(tmp_path)
+    out = await _call(_ctx(), "upload_sticker_pack", {"path": str(manifest)})
+    assert not out.is_error, out.content[0].text
+    assert client.sent[0][1]["path"] == os.path.realpath(manifest)
+    assert not config.STAGING_DIR.exists()
+    client.ensure_daemon.assert_awaited_once()
+
+
+async def test_without_approval_a_manifest_pack_is_not_compared(monkeypatch, client, tmp_path):
+    monkeypatch.setattr(server, "_CONFIRM_SENDS", False)
+    _, manifest = _pack(tmp_path)
+    out = await _call(None, "upload_sticker_pack", {"path": str(manifest)})
+    assert not out.is_error, out.content[0].text

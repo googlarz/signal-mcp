@@ -2287,7 +2287,7 @@ def _file_state(arguments: dict, extra: list[str] | tuple = ()) -> list[tuple]:
 
 
 # Approved files are sent from a private copy, so rewriting the original afterwards changes nothing.
-# Sticker pack folders are not copied: they are only compared before and after the question.
+# A sticker manifest's folder is not copied: it is compared again just before the upload.
 _STAGE_MAX_AGE = 3600  # seconds: a send is over long before; older copies are a killed process's
 
 
@@ -3009,9 +3009,12 @@ async def call_tool(
             approved_ids = [job["id"] for job in due]
 
     staged: list[Path] = []
+    # a zip is one file and is copied like any other
+    manifest_pack = name == "upload_sticker_pack" and not os.path.realpath(
+        os.path.expanduser(str(arguments["path"]))).endswith(".zip")
     try:
         # at once: from here on the client reads the copies, whatever happens to the originals
-        if approved_files and name != "upload_sticker_pack":
+        if approved_files and not manifest_pack:
             try:
                 arguments = await asyncio.to_thread(_stage_arguments, arguments, approved_files, staged)
             except _FileChanged:
@@ -3470,6 +3473,10 @@ async def call_tool(
             return _ok({"base64": data})
 
         elif name == "upload_sticker_pack":
+            # the daemon is up by now, so this is as late as the folder can be compared
+            if approved_files and manifest_pack:
+                if (await asyncio.to_thread(_call_files, name, arguments))[1] != approved_files:
+                    return _err(_FILES_CHANGED)
             url = await client.upload_sticker_pack(arguments["path"])
             return _ok({"url": url})
 
@@ -3673,6 +3680,8 @@ async def call_tool(
         else:
             return _err(f"Unknown tool: {name}")
 
+    except _Unshowable as e:
+        return _err(f"{e} Nothing was sent or changed.")
     except SignalError as e:
         message = str(e)
         if "trust_identity" in message and (reason := _admin_off()):
