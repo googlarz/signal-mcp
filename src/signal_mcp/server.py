@@ -2407,6 +2407,7 @@ _SETTINGS = {
 # The target is always one of the user's own messages: signal-cli takes no author for these
 _OWN_TARGET = {"delete_message", "delete_group_message", "terminate_poll"}
 _MAX_TARGETS = 10
+_APPROVAL_HEADING = "Approve this Signal action?"
 _MAX_EXPIRATION_SECONDS = 2_419_200  # four weeks, the longest timer Signal offers
 
 
@@ -2432,12 +2433,16 @@ def _stored_poll(conversation: str, author: str, timestamp: int) -> dict | None:
     return None
 
 
+def _when(timestamp: int) -> str:
+    try:
+        return datetime.fromtimestamp(timestamp / 1000).strftime("%Y-%m-%d %H:%M:%S")
+    except (OverflowError, ValueError, OSError):
+        return "no real date"
+
+
 def _target_line(author: str, timestamp: int, conversation: str | None = None) -> str:
     """Which message a call acts on, from the local store: author, time and how it starts."""
-    try:
-        when = datetime.fromtimestamp(timestamp / 1000).strftime("%Y-%m-%d %H:%M:%S")
-    except (OverflowError, ValueError, OSError):
-        when = "no real date"
+    when = _when(timestamp)
     body = _stored_body(author, timestamp)
     if body is None:
         shown = "not in the local store"
@@ -2450,15 +2455,19 @@ def _target_line(author: str, timestamp: int, conversation: str | None = None) -
     return f"Target message: from {_named(author)}, {when}: {shown}"
 
 
+def _receipt_lines(stamps: list, bodies: list, shown: int) -> list[str]:
+    """A read receipt's targets in short: how many there are, and how the first *shown* begin."""
+    lines = [f"Messages: {len(stamps)} ({sum(body is None for body in bodies)} not in the local store)"]
+    for stamp, body in zip(stamps[:shown], bodies):
+        text = ("not in the local store" if body is None
+                else _quoted(body, 24) if body.strip() else "(no text)")
+        lines.append(f"- {_when(stamp)}: {text}")
+    if len(stamps) > shown:
+        lines.append(f"... and {len(stamps) - shown} more, listed in timestamps below")
+    return lines
+
+
 def _target_lines(name: str, arguments: dict) -> list[str]:
-    if name == "send_read_receipt":
-        sender, stamps = arguments.get("sender"), arguments.get("timestamps") or []
-        lines = [_target_line(sender, stamp) for stamp in stamps[:_MAX_TARGETS]]
-        if len(stamps) > _MAX_TARGETS:
-            unknown = sum(_stored_body(sender, stamp) is None for stamp in stamps)
-            lines.append(f"... and {len(stamps) - _MAX_TARGETS} more; {unknown} of {len(stamps)} "
-                         "are not in the local store.")
-        return lines
     if "target_timestamp" not in arguments:
         return []
     author = get_client().account if name in _OWN_TARGET else arguments.get("target_author")
@@ -2535,6 +2544,7 @@ def _send_summary(
 
     None means the call cannot be shown honestly (no destination, or nothing to send)."""
     lines = [f"Tool: {name}"]
+    receipt_at = 0  # where a read receipt's targets go, once the rest is known
     if name in _ADMIN_TOOLS and name != "set_webhook":
         return lines + _admin_lines(name, arguments)
     if name == "upload_sticker_pack":
@@ -2590,6 +2600,7 @@ def _send_summary(
             if name == "update_contact" and all(v is None for k, v in arguments.items() if k != "number"):
                 return None
             lines.append(_ACTIONS[name])
+            receipt_at = len(lines)
             lines += _target_lines(name, arguments)
             if name == "vote_poll":
                 lines += _vote_lines(arguments)
@@ -2610,6 +2621,15 @@ def _send_summary(
                 if key not in dest_keys and key not in addressing}
     for key in sorted(rendered, key=lambda k: _preview_rank(k, rendered[k])):
         lines += rendered[key]
+    if name == "send_read_receipt":
+        sender, stamps = arguments.get("sender"), arguments.get("timestamps") or []
+        bodies = [_stored_body(sender, stamp) for stamp in stamps]
+        # as much detail as the macOS dialog can show; the whole list is among the arguments either way
+        for shown in range(min(_MAX_TARGETS, len(stamps)), -1, -1):
+            detailed = lines[:receipt_at] + _receipt_lines(stamps, bodies, shown) + lines[receipt_at:]
+            if _mac_dialog.fits("\n".join([_APPROVAL_HEADING, *detailed])):
+                break
+        return detailed
     return lines
 
 
@@ -2855,8 +2875,11 @@ async def _confirm_send(
         lines = _send_summary(name, arguments, due, pack)
         if lines is None:
             return "This call cannot be summarised for approval, so nothing was sent or changed."
-        question = "Approve this Signal action?\n" + "\n".join(lines)
+        question = "\n".join([_APPROVAL_HEADING, *lines])
         if not elicits:
+            if name == "send_read_receipt" and not _mac_dialog.fits(question):
+                return ("This is too many messages to show in the approval dialog, so nothing was sent or "
+                        "changed. Send read receipts for 20 or fewer messages per call.")
             if refusal := await _mac_dialog.ask(question):
                 return refusal
         elif not session.can_send_request:

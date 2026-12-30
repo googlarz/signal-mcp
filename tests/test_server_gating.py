@@ -167,14 +167,60 @@ def test_preview_shows_the_question_of_a_stored_poll(client):
 
 def test_receipt_preview_lists_the_messages_and_counts_the_unknown(client):
     stamps = [TS + i for i in range(14)]
-    _store(THEM, "hello there", ts=TS)
+    _store(THEM, "hello there " + "x" * 80, ts=TS)
     _store(THEM, "in a group", ts=TS + 1, group_id="g1")
     question = _question("send_read_receipt", {"sender": THEM, "timestamps": stamps})
-    lines = [line for line in question.splitlines() if line.startswith("Target message:")]
-    assert len(lines) == 10
-    assert "hello there" in lines[0] and "in a group" in lines[1] and "not in the local store" in lines[2]
-    assert "4 more" in question and "12 of 14" in question
+    assert "Messages: 14 (12 not in the local store)" in question
+    lines = [line for line in question.splitlines() if line.startswith("- ")]
+    assert '"hello there xxxxxxxxxxxx"' in lines[0]
+    assert '"in a group"' in lines[1] and "not in the local store" in lines[2]
+    assert f"and {14 - len(lines)} more, listed in timestamps below" in question
     assert str(stamps[-1]) in question  # the raw list is shown in full
+
+
+def test_a_receipt_for_one_message_shows_it(client):
+    _store(THEM, "hello there")
+    question = _question("send_read_receipt", {"sender": THEM, "timestamps": [TS]})
+    assert "Messages: 1 (0 not in the local store)" in question and '"hello there"' in question
+    assert "more, listed" not in question
+
+
+def _dialog_ctx():
+    ctx = _ctx()
+    ctx.session.check_client_capability.return_value = False
+    return ctx
+
+
+@pytest.fixture
+def dialog(monkeypatch):
+    monkeypatch.setattr(server._mac_dialog, "PLATFORM", "darwin")
+    show = AsyncMock(return_value=None)
+    monkeypatch.setattr(server._mac_dialog, "_show", show)
+    return show
+
+
+@pytest.mark.parametrize("known", [False, True])
+async def test_a_receipt_for_20_messages_fits_the_macos_dialog(monkeypatch, client, dialog, known):
+    # the longest name line there is: a self-chosen name of wide letters
+    monkeypatch.setattr(client_mod, "_contact_cache", {THEM: "W" * 200})
+    stamps = [TS + i * 90_000 for i in range(20)]
+    if known:
+        for stamp in stamps:
+            _store(THEM, "W" * 100, ts=stamp)
+    result = await _call(_dialog_ctx(), "send_read_receipt", {"sender": THEM, "timestamps": stamps})
+    assert not result.is_error, result.content[0].text
+    shown = dialog.await_args.args[0]
+    assert "Messages: 20 (" in shown and all(str(stamp) in shown for stamp in stamps)
+    client.send_read_receipt.assert_awaited_once()
+
+
+async def test_a_receipt_too_long_for_the_dialog_says_to_send_fewer(client, dialog):
+    result = await _call(_dialog_ctx(), "send_read_receipt",
+                         {"sender": THEM, "timestamps": [TS + i for i in range(60)]})
+    text = result.content[0].text
+    assert "20 or fewer" in text and "nothing was sent" in text
+    dialog.assert_not_awaited()
+    client.send_read_receipt.assert_not_awaited()
 
 
 @pytest.mark.parametrize("ts", [1, 10**15, 10**30])
