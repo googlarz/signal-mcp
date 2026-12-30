@@ -3,6 +3,8 @@
 import csv
 import io
 import json
+import logging
+import os
 import re
 import sqlite3
 import stat
@@ -13,6 +15,8 @@ from datetime import datetime
 from pathlib import Path
 
 from .models import Attachment, Message
+
+logger = logging.getLogger(__name__)
 
 DB_PATH = Path.home() / ".local" / "share" / "signal-mcp" / "messages.db"
 
@@ -212,7 +216,104 @@ def _create_schema() -> None:
             _write_schema(conn)
 
     _retry_busy(setup)
+    try:
+        _retry_busy(_migrate)
+    except Exception as e:  # nothing was changed; the store works as before and a later start retries
+        logger.warning("could not merge duplicate messages in %s, leaving them: %s", DB_PATH, e)
     _initialized_paths.add(db_key)
+
+
+# ── 1.45.0 migration: one row per message ────────────────────────────────────
+
+_SCHEMA_VERSION = 1
+
+
+def _find_twins(conn: sqlite3.Connection) -> list[tuple[sqlite3.Row, sqlite3.Row]]:
+    """(keep, drop) pairs: an MCP send ("sent_..." id) and the same message stored once more
+    from another source -- same time, sender, conversation and text. The older row is kept."""
+    rows = conn.execute(
+        "SELECT rowid AS row_no, * FROM messages WHERE timestamp IN"
+        " (SELECT timestamp FROM messages WHERE substr(id, 1, 5) = 'sent_')"
+        " ORDER BY timestamp, rowid"
+    ).fetchall()
+    pairs, used = [], set()
+    by_time: dict[int, list[sqlite3.Row]] = {}
+    for row in rows:
+        by_time.setdefault(row["timestamp"], []).append(row)
+    for group in by_time.values():
+        others = [r for r in group if not r["id"].startswith("sent_")]
+        for sent in (r for r in group if r["id"].startswith("sent_")):
+            for other in others:
+                if (other["id"] not in used and other["sender"] == sent["sender"]
+                        and other["body"].strip() == sent["body"].strip()
+                        and _same_message((sent["sender"], sent["recipient"], sent["group_id"]),
+                                          (other["sender"], other["recipient"], other["group_id"]), "")):
+                    used.add(other["id"])
+                    pairs.append(tuple(sorted((sent, other), key=lambda r: r["row_no"])))
+                    break
+    return pairs
+
+
+def _write_backup(path: Path) -> None:
+    """Copy the database to *path*, owner-only. Appears under that name only once it is complete."""
+    part = path.with_name(path.name + ".tmp")
+    part.unlink(missing_ok=True)
+    os.close(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))  # VACUUM fills an empty file
+    # a second connection: VACUUM can't run inside the transaction that holds the write lock
+    source = sqlite3.connect(str(DB_PATH))
+    try:
+        source.execute("VACUUM INTO ?", (str(part),))
+    finally:
+        source.close()
+    with open(part, "rb+") as f:
+        os.fsync(f.fileno())
+    os.replace(part, path)
+
+
+def _back_up_before_delete(doomed: list[sqlite3.Row]) -> None:
+    """Make sure every row about to be deleted is in the backup; an existing one is never replaced."""
+    path = DB_PATH.with_name(DB_PATH.name + ".pre-1.45.bak")
+    if not path.exists():
+        _write_backup(path)
+        return
+    backup = sqlite3.connect(str(path))
+    try:
+        for row in doomed:
+            if not backup.execute("SELECT 1 FROM messages WHERE id = ? AND body = ?",
+                                  (row["id"], row["body"])).fetchone():
+                raise ValueError(f"{path} is from another state of the database; move it away to merge")
+    finally:
+        backup.close()
+
+
+def _merge_twin(conn: sqlite3.Connection, keep: sqlite3.Row, drop: sqlite3.Row) -> None:
+    """Move what only *drop* has onto *keep*, then delete *drop*."""
+    extras = json.loads(drop["extras"] or "{}") | json.loads(keep["extras"] or "{}")
+    conn.execute(
+        "UPDATE messages SET recipient = ?, quote_id = ?, extras = ?, is_read = ? WHERE id = ?",
+        (keep["recipient"] or drop["recipient"], keep["quote_id"] or drop["quote_id"],
+         json.dumps(extras) if extras else None, max(keep["is_read"], drop["is_read"]), keep["id"]),
+    )
+    conn.execute(
+        "UPDATE attachments SET message_id = ? WHERE message_id = ? AND (content_type, filename)"
+        " NOT IN (SELECT content_type, filename FROM attachments WHERE message_id = ?)",
+        (keep["id"], drop["id"], keep["id"]),
+    )
+    conn.execute("DELETE FROM attachments WHERE message_id = ?", (drop["id"],))
+    conn.execute("DELETE FROM messages WHERE id = ?", (drop["id"],))
+
+
+def _migrate() -> None:
+    with _db(immediate=True) as conn:
+        # checked under the lock: another process may have just done it
+        if conn.execute("PRAGMA user_version").fetchone()[0] >= _SCHEMA_VERSION:
+            return
+        twins = _find_twins(conn)
+        if twins:
+            _back_up_before_delete([drop for _, drop in twins])
+            for keep, drop in twins:
+                _merge_twin(conn, keep, drop)
+        conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
 
 
 def _extras_json(msg: Message) -> str | None:
