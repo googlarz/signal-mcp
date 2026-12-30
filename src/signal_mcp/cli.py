@@ -1,6 +1,7 @@
 """CLI entrypoint for signal-mcp."""
 
 import asyncio
+import contextlib
 import json
 import os
 import plistlib
@@ -38,6 +39,7 @@ _WATCH_SCHEDULE_INTERVAL = 60.0  # seconds between scheduled-message checks in w
 _DESKTOP_RETRY_FIRST = 2.0       # seconds; doubles after each further Desktop import error
 _DESKTOP_RETRY_MAX = 300.0
 _WATCH_BATCH_MAX = 200           # printed and posted per cycle; a long catch-up is stored, not replayed
+_WATCH_STOP_GRACE = 18.0         # seconds a SIGTERMed watcher finishes its cycle; launchd kills at 20
 
 
 def _flag_or(name: str, if_unknown: bool) -> bool:
@@ -120,6 +122,7 @@ class _WatchReceiver:
         self._delay = 0.0
         self._retry_at = 0.0
         self._notices: dict[str, str] = {}
+        self.stopping = False        # set on SIGTERM: no new receive is started
 
     def _log(self, text: str) -> None:
         if not self._quiet:
@@ -167,6 +170,8 @@ class _WatchReceiver:
         return inserted if inserted and result["incremental"] else []
 
     async def _from_signal_cli(self) -> list:
+        if self.stopping:
+            return []
         try:
             if self._desktop and not self._failing and not await self._client._daemon_alive():
                 return []
@@ -337,17 +342,41 @@ def receive(watch: bool, timeout: int, interval: int, as_json: bool, webhook_url
                     click.echo(f"Watching for messages via {source} (Ctrl+C to stop)…", err=True)
                 receiver = _WatchReceiver(client, timeout, use_desktop, quiet=as_json)
                 scheduler = _WatchScheduler(client, quiet=as_json) if send_scheduled else None
-                while True:
-                    try:
-                        await _emit(await receiver.cycle())
-                    except SignalCliNotFoundError:
+                loop, task, idle = asyncio.get_running_loop(), asyncio.current_task(), False
+
+                def _stop():
+                    """SIGTERM: let the cycle under way finish, for a while; don't sit out the pause."""
+                    if not receiver.stopping:
+                        receiver.stopping = True
+                        if idle:
+                            task.cancel()
+                        else:
+                            loop.call_later(_WATCH_STOP_GRACE, task.cancel)
+
+                # not on Windows, nor outside the main thread
+                with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
+                    loop.add_signal_handler(signal.SIGTERM, _stop)
+                try:
+                    while not receiver.stopping:
+                        try:
+                            await _emit(await receiver.cycle())
+                        except SignalCliNotFoundError:
+                            raise
+                        except Exception as e:
+                            if not as_json:
+                                click.echo(f"[watch] receive error: {e}", err=True)
+                        if receiver.stopping:
+                            break
+                        if scheduler:
+                            await scheduler.tick()
+                        if receiver.stopping:
+                            break
+                        idle = True
+                        await asyncio.sleep(interval)
+                        idle = False
+                except asyncio.CancelledError:
+                    if not receiver.stopping:
                         raise
-                    except Exception as e:
-                        if not as_json:
-                            click.echo(f"[watch] receive error: {e}", err=True)
-                    if scheduler:
-                        await scheduler.tick()
-                    await asyncio.sleep(interval)
     try:
         run(_run())
     except KeyboardInterrupt:
