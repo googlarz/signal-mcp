@@ -167,10 +167,38 @@ def test_two_processes_migrate_once(db, tmp_path):
             "store.DB_PATH = Path(sys.argv[1]); store.init_db()")
     procs = [subprocess.Popen([sys.executable, "-c", code, str(db)], stderr=subprocess.PIPE, text=True)
              for _ in range(2)]
+    said = ""
     for p in procs:
         _, err = p.communicate(timeout=60)
-        assert p.returncode == 0 and not err, err
+        assert p.returncode == 0, err
+        said += err
+    assert said.count(str(backup_of(db))) == 1, said  # one of them made the copy and said where
     version, left = dump(db)
     assert version == 1 and len(left) == 3000
     assert len(dump(backup_of(db))[1]) == 6000
     assert sorted(x.name for x in tmp_path.glob("messages.db*bak*")) == ["messages.db.pre-1.45.bak"]
+
+
+@pytest.mark.parametrize("delete", [
+    lambda: store.clear_store(),
+    lambda: store.delete_conversation_messages(ALICE),
+    lambda: store.delete_conversation_messages("+15550009999"),  # no live row: the copy may still have some
+    lambda: store.prune_old_messages(days=1),
+], ids=["clear", "conversation", "conversation-with-no-live-row", "prune"])
+def test_deleting_messages_removes_the_backup_too(db, delete):
+    build_old_db(db, TWINS)
+    store.init_db()
+    leftover = db.with_name(db.name + ".pre-1.45.bak.tmp")  # a copy cut short by a kill
+    leftover.write_bytes(b"half a database")
+    assert backup_of(db).exists()
+
+    delete()
+
+    assert not backup_of(db).exists() and not leftover.exists()
+
+
+def test_the_backup_path_is_logged_once(db, monkeypatch, caplog):
+    build_old_db(db, TWINS)
+    store.init_db()
+    reinit(monkeypatch)
+    assert caplog.text.count(str(backup_of(db))) == 1

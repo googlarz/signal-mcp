@@ -254,6 +254,17 @@ def _find_twins(conn: sqlite3.Connection) -> list[tuple[sqlite3.Row, sqlite3.Row
     return pairs
 
 
+def _backup_path() -> Path:
+    return DB_PATH.with_name(DB_PATH.name + ".pre-1.45.bak")
+
+
+def _remove_backup() -> None:
+    """The copy made before the merge must not outlive what the user deletes."""
+    path = _backup_path()
+    for file in (path, path.with_name(path.name + ".tmp")):
+        file.unlink(missing_ok=True)
+
+
 def _write_backup(path: Path) -> None:
     """Copy the database to *path*, owner-only. Appears under that name only once it is complete."""
     part = path.with_name(path.name + ".tmp")
@@ -268,11 +279,13 @@ def _write_backup(path: Path) -> None:
     with open(part, "rb+") as f:
         os.fsync(f.fileno())
     os.replace(part, path)
+    logger.warning("saved a copy of the message store to %s before merging duplicate messages; "
+                   "deleting or pruning messages removes it", path)
 
 
 def _back_up_before_delete(doomed: list[sqlite3.Row]) -> None:
     """Make sure every row about to be deleted is in the backup; an existing one is never replaced."""
-    path = DB_PATH.with_name(DB_PATH.name + ".pre-1.45.bak")
+    path = _backup_path()
     if not path.exists():
         _write_backup(path)
         return
@@ -713,6 +726,7 @@ def clear_store() -> int:
     """Delete ALL locally stored messages and attachments. Returns count deleted."""
     init_db()
     with _db(immediate=True) as conn:
+        _remove_backup()
         count = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
         conn.execute("DELETE FROM attachments")
         conn.execute("DELETE FROM messages")
@@ -727,6 +741,7 @@ def delete_conversation_messages(recipient: str, own_number: str = "") -> int:
     _where, params = _conversation_where(recipient, own_number)
     params = tuple(params)
     with _db(immediate=True) as conn:
+        _remove_backup()
         count = conn.execute(f"SELECT COUNT(*) FROM messages WHERE {_where}", params).fetchone()[0]
         if count == 0:
             return 0
@@ -834,6 +849,7 @@ def prune_old_messages(days: int = 180) -> int:
     init_db()
     cutoff_ms = int((datetime.now().timestamp() - days * 86400) * 1000)
     with _db(immediate=True) as conn:
+        _remove_backup()
         count = conn.execute(
             "SELECT COUNT(*) FROM messages WHERE timestamp < ?", (cutoff_ms,)
         ).fetchone()[0]
