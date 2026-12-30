@@ -235,7 +235,7 @@ GATED = {
     "create_group": {"name": "Club", "members": ["+4915100000001"]},
     "update_group": {"group_id": "g1", "description": "join evil.test"},
     "update_profile": {"about": "visit evil.test"},
-    "set_webhook": {"url": "http://evil.test/hook"},
+    "set_webhook": {"url": "http://127.0.0.1:9/evil"},
 }
 
 

@@ -40,6 +40,7 @@ from .client import (
 )
 from .config import check_signal_cli_version, is_service_installed, lock_is_live
 from .tool_annotations import annotations_for
+from .webhook import check_webhook_url
 from . import __version__, config as _config, desktop as _desktop, mac_dialog as _mac_dialog, store as _store
 
 app = Server(
@@ -1874,6 +1875,7 @@ TOOLS += [
         description=(
             "Save or clear the webhook URL that signal-mcp's background receiver (signal-mcp receive --watch, run by install-service) POSTs every incoming message to. "
             "url (optional): an http(s) URL such as 'http://localhost:5678/webhook/signal'; omit it or pass null/empty to clear. "
+            "Only this computer is accepted (localhost or a loopback address such as 127.0.0.1 or ::1, no user name or password) unless the owner listed the host in SIGNAL_MCP_WEBHOOK_HOSTS; redirects are not followed. "
             "Stored in ~/.local/share/signal-mcp/webhook.json; the receiver reads it at startup, so restart the service for a change to apply. The SIGNAL_MCP_WEBHOOK environment variable overrides it. "
             "Payload: JSON {event: 'message', timestamp, sender, recipient, group_id, body, quote_id, attachments, is_read, receipt_type, expires_in_seconds, view_once}. "
             "Returns {status: 'webhook set', url} or {status: 'webhook cleared'}. Use get_webhook to check the value in effect."
@@ -2694,6 +2696,8 @@ def _precheck(name: str, arguments: dict) -> None:
         group_update_params(a["group_id"], **_group_kwargs(a))
     elif name == "update_profile":
         profile_params(**_profile_kwargs(a))
+    elif name == "set_webhook" and a.get("url"):
+        check_webhook_url(a["url"])
 
 
 def _approved(answer) -> bool:
@@ -3511,10 +3515,17 @@ async def call_tool(
         elif name == "set_webhook":
             from .config import set_webhook_url
             url = arguments.get("url") or None
+            if url is None:
+                set_webhook_url(None)
+                return _ok({"status": "webhook cleared"})
+            try:
+                local = check_webhook_url(url)
+            except ValueError as e:
+                return _err(f"{e} Nothing was changed.")
             set_webhook_url(url)
-            if url:
-                return _ok({"status": "webhook set", "url": url})
-            return _ok({"status": "webhook cleared"})
+            note = ("This host is not on this computer: the watch service needs it in "
+                    "SIGNAL_MCP_WEBHOOK_HOSTS too, or it will not post.")
+            return _ok({"status": "webhook set", "url": url, **({} if local else {"note": note})})
 
         elif name == "get_webhook":
             from .config import get_webhook_url
