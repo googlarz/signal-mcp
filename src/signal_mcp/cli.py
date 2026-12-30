@@ -157,7 +157,8 @@ class _WatchReceiver:
                 self._delay = min(self._delay * 2 or _DESKTOP_RETRY_FIRST, _DESKTOP_RETRY_MAX)
                 self._retry_at = time.monotonic() + self._delay
             self._notice("desktop", f"desktop sync error: {e}")
-            return []
+            # stored before it failed: no later sync calls these new again
+            return inserted if getattr(e, "incremental", False) else []
         self._imported_state, self._failing, self._delay, self._retry_at = state, False, 0.0, 0.0
         self._notices.pop("desktop", None)
         if result["imported"] > 0:
@@ -310,9 +311,10 @@ def receive(watch: bool, timeout: int, interval: int, as_json: bool, webhook_url
                     click.echo(json.dumps(msg.to_dict(), default=str))
                 else:
                     _print_message(msg)
-        if effective_webhook and messages:
+        # read again each time: a watcher must stop when the saved webhook is cleared or replaced
+        if messages and (url := webhook_url or get_webhook_url()):
             # only a URL given on the command line may skip the host check
-            await post_webhook_batch(effective_webhook, messages, trusted=bool(webhook_url))
+            await post_webhook_batch(url, messages, trusted=bool(webhook_url))
 
     async def _run():
         async with SignalClient() as client:

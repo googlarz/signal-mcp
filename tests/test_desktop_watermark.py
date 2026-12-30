@@ -195,3 +195,50 @@ def test_an_explicit_full_import_may_restore(signal_desktop):
     store.clear_store()
     desktop.import_from_desktop()
     assert stored() == ["old"]
+
+
+# ── late arrivals that the old mark had already passed ───────────────────────
+
+def upgraded(signal_desktop, *, deleted=False):
+    """What 1.44 left behind: imported up to "newest", then one more that arrived with an old date."""
+    signal_desktop("deleted under 1.44", NOW - 10 * DAY)
+    signal_desktop("newest at the last 1.44 sync", NOW - 5 * DAY)
+    store.save_messages_batch(desktop._read_messages_from_plain_db(_source(), own_number=OWN)[1:])
+    store.set_meta("desktop_last_sync", str(NOW - 5 * DAY))
+    signal_desktop("arrived late", NOW - 30 * DAY)
+
+
+def test_the_first_sync_after_an_upgrade_fetches_what_the_old_mark_skipped(signal_desktop):
+    upgraded(signal_desktop)
+    assert desktop.sync_from_desktop()["imported"] == 1
+    desktop.sync_from_desktop()
+    assert stored() == ["arrived late", "newest at the last 1.44 sync"]
+
+
+def test_a_failed_first_sync_leaves_the_late_arrival_for_the_next(signal_desktop, monkeypatch):
+    upgraded(signal_desktop)
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "save_messages_batch", lambda *a: (_ for _ in ()).throw(sqlite3.OperationalError("x")))
+        with pytest.raises(sqlite3.OperationalError):
+            desktop.sync_from_desktop()
+    assert store.get_meta("desktop_last_received") is None
+    assert desktop.sync_from_desktop()["imported"] == 1
+
+
+@pytest.mark.parametrize("incremental", [True, False])
+def test_a_sync_that_fails_after_storing_says_whether_it_was_incremental(signal_desktop, monkeypatch, incremental):
+    signal_desktop("stored", NOW - 1000)
+    if incremental:
+        store.set_meta("desktop_last_sync", str(NOW - DAY))
+    real = store.set_meta
+
+    def failing(key, value):
+        if key == "desktop_last_received":
+            raise sqlite3.OperationalError("disk full")
+        real(key, value)
+
+    monkeypatch.setattr(store, "set_meta", failing)
+    inserted = []
+    with pytest.raises(sqlite3.OperationalError) as raised:
+        desktop.sync_from_desktop(inserted=inserted)
+    assert [m.body for m in inserted] == ["stored"] and raised.value.incremental is incremental

@@ -1278,7 +1278,7 @@ def test_sync_from_desktop_incremental(tmp_path):
     captured_since = {}
     original_read = None
 
-    def capture_read(db, own_number="", since_ms=0, after_received=0):
+    def capture_read(db, own_number="", since_ms=0, after_received=0, late_after_ms=0):
         captured_since["since_ms"] = since_ms
         return [msg]
 

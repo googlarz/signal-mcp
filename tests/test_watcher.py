@@ -11,6 +11,7 @@ import signal_mcp.cli as cli_mod
 import signal_mcp.store as store
 from signal_mcp import desktop
 from signal_mcp.cli import cli
+from signal_mcp.config import set_webhook_url
 from signal_mcp.client import DaemonAutoReceiveError, ReceiveBusyError, SignalCliNotFoundError, SignalError
 from signal_mcp.models import Message
 
@@ -303,3 +304,53 @@ def test_doctor_reads_a_systemd_unit_too(tmp_path, monkeypatch):
     monkeypatch.setattr(cli_mod, "SYSTEMD_SERVICE_PATH", unit)
     monkeypatch.setattr("signal_mcp.config.is_service_installed", lambda: True)
     assert cli_mod._service_args() == ["/usr/bin/signal-mcp", "receive", "--watch"]
+
+
+# ── a Desktop import that fails part of the way ──────────────────────────────
+
+@pytest.mark.parametrize("incremental, posted", [(True, [["stored before it failed"]]), (False, [])])
+def test_rows_stored_before_a_desktop_import_failed_still_go_out(incremental, posted):
+    watch = Watch(desktop_present=True)
+
+    def sync(inserted=None, **kwargs):
+        if watch.cycle:
+            return {"imported": 0, "incremental": True}
+        inserted.append(_msg("stored before it failed"))
+        error = desktop.DesktopImportError("database is locked")
+        error.incremental = incremental
+        raise error
+
+    watch._sync = sync
+    watch.run(1, "--webhook", HOOK)
+    assert _posted(watch) == posted
+
+
+# ── a webhook changed while watching ─────────────────────────────────────────
+
+OTHER_HOOK = "http://127.0.0.1:9999/other"
+
+
+def _changing(cycle):
+    if cycle == 1:
+        set_webhook_url(None)
+    if cycle == 2:
+        set_webhook_url(OTHER_HOOK)
+    return [_msg(f"m{cycle}", ts=1_700_000_000_000 + cycle)]
+
+
+def _sent_to(watch):
+    return [(call.args[0], call.args[1][0].body) for call in watch.post.await_args_list]
+
+
+def test_a_cleared_or_replaced_webhook_takes_effect_while_watching():
+    set_webhook_url(HOOK)
+    watch = Watch(receive=_changing, desktop_present=False)
+    watch.run(3)
+    assert _sent_to(watch) == [(HOOK, "m0"), (OTHER_HOOK, "m2")]
+
+
+def test_a_webhook_given_on_the_command_line_stays():
+    set_webhook_url(HOOK)
+    watch = Watch(receive=_changing, desktop_present=False)
+    watch.run(3, "--webhook", HOOK)
+    assert _sent_to(watch) == [(HOOK, "m0"), (HOOK, "m1"), (HOOK, "m2")]
