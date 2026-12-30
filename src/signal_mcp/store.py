@@ -3,15 +3,23 @@
 import csv
 import io
 import json
+import logging
+import os
+import re
 import sqlite3
 import stat
+import tempfile
 import threading
 import time
+import unicodedata
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
+from . import config as _config
 from .models import Attachment, Message
+
+logger = logging.getLogger(__name__)
 
 DB_PATH = Path.home() / ".local" / "share" / "signal-mcp" / "messages.db"
 
@@ -20,15 +28,38 @@ _thread_local = threading.local()  # per-thread connection cache
 _init_lock = threading.Lock()  # a new database must be set up by one thread at a time
 
 
+_BUSY_ATTEMPTS = 40
+_BUSY_PAUSE = 0.05
+_FILE_WAIT = 60  # a replay holds the set-aside file while it stores what is in it
+
+
+def is_busy(error: Exception) -> bool:
+    """Whether *error* is another process holding the database, so trying again can help."""
+    return isinstance(error, sqlite3.OperationalError) and ("locked" in str(error) or "busy" in str(error))
+
+
+def _retry_busy(action):
+    """Run *action*, again (a bounded number of times) while another process holds the database."""
+    for attempt in range(_BUSY_ATTEMPTS):
+        try:
+            return action()
+        except sqlite3.OperationalError as e:
+            if not is_busy(e) or attempt == _BUSY_ATTEMPTS - 1:
+                raise
+            time.sleep(_BUSY_PAUSE)
+
+
 def _connect() -> sqlite3.Connection:
     """Return the cached per-thread connection, creating it if needed."""
     conn = getattr(_thread_local, "conn", None)
     if conn is not None:
         return conn
-    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    _config.private_dir(DB_PATH.parent)
     conn = sqlite3.connect(str(DB_PATH), check_same_thread=False)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA busy_timeout=5000")  # first: every statement below may have to wait
+    # Switching a new database to WAL reports "locked" at once instead of waiting.
+    _retry_busy(lambda: conn.execute("PRAGMA journal_mode=WAL"))
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA cache_size=-16000")   # 16 MB page cache
     conn.execute("PRAGMA temp_store=memory")
@@ -43,12 +74,19 @@ def _connect() -> sqlite3.Connection:
 
 
 @contextmanager
-def _db():
+def _db(immediate: bool = False):
+    """A transaction on this thread's connection.
+
+    immediate: take the write lock before the first read, for anything that reads and then
+    writes what it read -- otherwise two processes can both act on the old value.
+    """
     conn = _connect()
     try:
+        if immediate:
+            conn.execute("BEGIN IMMEDIATE")
         yield conn
         conn.commit()
-    except Exception:
+    except BaseException:  # an open transaction would poison the cached connection
         conn.rollback()
         raise
     # Connection is kept open for reuse — not closed here
@@ -61,181 +99,532 @@ def init_db() -> None:
         _create_schema()
 
 
+_SCHEMA = """
+    CREATE TABLE IF NOT EXISTS messages (
+        id          TEXT PRIMARY KEY,
+        sender      TEXT NOT NULL,
+        recipient   TEXT,
+        body        TEXT NOT NULL DEFAULT '',
+        timestamp   INTEGER NOT NULL,
+        group_id    TEXT,
+        quote_id    TEXT,
+        is_read     INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS attachments (
+        id           INTEGER PRIMARY KEY AUTOINCREMENT,
+        message_id   TEXT NOT NULL REFERENCES messages(id),
+        content_type TEXT NOT NULL,
+        filename     TEXT NOT NULL,
+        local_path   TEXT,
+        size         INTEGER
+    );
+    CREATE INDEX IF NOT EXISTS idx_attachments_message ON attachments(message_id);
+    CREATE INDEX IF NOT EXISTS idx_messages_sender    ON messages(sender);
+    CREATE INDEX IF NOT EXISTS idx_messages_group     ON messages(group_id);
+    CREATE INDEX IF NOT EXISTS idx_messages_timestamp ON messages(timestamp);
+    CREATE INDEX IF NOT EXISTS idx_messages_sender_ts    ON messages(sender, timestamp);
+    CREATE INDEX IF NOT EXISTS idx_messages_group_ts     ON messages(group_id, timestamp);
+    CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+        id UNINDEXED,
+        body,
+        sender,
+        content=messages,
+        content_rowid=rowid
+    );
+    CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
+        INSERT INTO messages_fts(rowid, id, body, sender)
+        VALUES (new.rowid, new.id, new.body, new.sender);
+    END;
+    CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
+        INSERT INTO messages_fts(messages_fts, rowid, id, body, sender)
+        VALUES ('delete', old.rowid, old.id, old.body, old.sender);
+    END;
+    CREATE TABLE IF NOT EXISTS conversations (
+        id   TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        type TEXT NOT NULL DEFAULT 'direct'
+    );
+    CREATE TABLE IF NOT EXISTS meta (
+        key   TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS scheduled_messages (
+        id          INTEGER PRIMARY KEY AUTOINCREMENT,
+        recipient   TEXT,
+        group_id    TEXT,
+        message     TEXT NOT NULL,
+        send_at     TEXT NOT NULL,
+        created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now')),
+        status      TEXT NOT NULL DEFAULT 'pending',
+        error       TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_scheduled_status ON scheduled_messages(status, send_at);
+    -- signal-cli's sendPollVote requires a "vote-count" that must increase by 1
+    -- each time this account votes on a given poll (identified by the poll
+    -- message's author+timestamp, not a separate poll ID — signal-cli has none).
+    CREATE TABLE IF NOT EXISTS poll_votes (
+        poll_author    TEXT NOT NULL,
+        poll_timestamp INTEGER NOT NULL,
+        vote_count     INTEGER NOT NULL,
+        PRIMARY KEY (poll_author, poll_timestamp)
+    );
+"""
+
+
+def _statements(script: str):
+    """Split a script, because executescript() would commit the surrounding transaction."""
+    statement = ""
+    for line in script.splitlines(keepends=True):
+        statement += line
+        if sqlite3.complete_statement(statement):
+            yield statement
+            statement = ""
+
+
+def _write_schema(conn: sqlite3.Connection) -> None:
+    for statement in _statements(_SCHEMA):
+        conn.execute(statement)
+    # Migrate: add recipient column if upgrading from pre-1.1 schema
+    try:
+        conn.execute("ALTER TABLE messages ADD COLUMN recipient TEXT")
+    except sqlite3.OperationalError:
+        pass  # column already exists
+    # Migrate: optional incoming-message data (mentions, previews, polls, ...) as JSON
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(messages)")}
+    if "extras" not in cols:
+        conn.execute("ALTER TABLE messages ADD COLUMN extras TEXT")
+    # Migrate: when a scheduled message was claimed for sending (epoch seconds)
+    sched_cols = {r["name"] for r in conn.execute("PRAGMA table_info(scheduled_messages)")}
+    if "claimed_at" not in sched_cols:
+        try:
+            conn.execute("ALTER TABLE scheduled_messages ADD COLUMN claimed_at INTEGER")
+        except sqlite3.OperationalError as e:
+            if "duplicate column" not in str(e):
+                raise  # otherwise another process added it first
+    # Indexes on recipient must be created after migration (column may have just been added)
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_messages_recipient ON messages(recipient)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_messages_recipient_ts ON messages(recipient, timestamp)"
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_messages_unread "
+        "ON messages(is_read, sender, timestamp) WHERE is_read = 0"
+    )
+
+
 def _create_schema() -> None:
     db_key = str(DB_PATH)
     if db_key in _initialized_paths:
         return
-    with _db() as conn:
-        conn.executescript("""
-            CREATE TABLE IF NOT EXISTS messages (
-                id          TEXT PRIMARY KEY,
-                sender      TEXT NOT NULL,
-                recipient   TEXT,
-                body        TEXT NOT NULL DEFAULT '',
-                timestamp   INTEGER NOT NULL,
-                group_id    TEXT,
-                quote_id    TEXT,
-                is_read     INTEGER NOT NULL DEFAULT 0
-            );
-            CREATE TABLE IF NOT EXISTS attachments (
-                id           INTEGER PRIMARY KEY AUTOINCREMENT,
-                message_id   TEXT NOT NULL REFERENCES messages(id),
-                content_type TEXT NOT NULL,
-                filename     TEXT NOT NULL,
-                local_path   TEXT,
-                size         INTEGER
-            );
-            CREATE INDEX IF NOT EXISTS idx_attachments_message ON attachments(message_id);
-            CREATE INDEX IF NOT EXISTS idx_messages_sender    ON messages(sender);
-            CREATE INDEX IF NOT EXISTS idx_messages_group     ON messages(group_id);
-            CREATE INDEX IF NOT EXISTS idx_messages_timestamp ON messages(timestamp);
-            CREATE INDEX IF NOT EXISTS idx_messages_sender_ts    ON messages(sender, timestamp);
-            CREATE INDEX IF NOT EXISTS idx_messages_group_ts     ON messages(group_id, timestamp);
-            CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
-                id UNINDEXED,
-                body,
-                sender,
-                content=messages,
-                content_rowid=rowid
-            );
-            CREATE TRIGGER IF NOT EXISTS messages_ai AFTER INSERT ON messages BEGIN
-                INSERT INTO messages_fts(rowid, id, body, sender)
-                VALUES (new.rowid, new.id, new.body, new.sender);
-            END;
-            CREATE TRIGGER IF NOT EXISTS messages_ad AFTER DELETE ON messages BEGIN
-                INSERT INTO messages_fts(messages_fts, rowid, id, body, sender)
-                VALUES ('delete', old.rowid, old.id, old.body, old.sender);
-            END;
-            CREATE TABLE IF NOT EXISTS conversations (
-                id   TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                type TEXT NOT NULL DEFAULT 'direct'
-            );
-            CREATE TABLE IF NOT EXISTS meta (
-                key   TEXT PRIMARY KEY,
-                value TEXT NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS scheduled_messages (
-                id          INTEGER PRIMARY KEY AUTOINCREMENT,
-                recipient   TEXT,
-                group_id    TEXT,
-                message     TEXT NOT NULL,
-                send_at     TEXT NOT NULL,
-                created_at  TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%S', 'now')),
-                status      TEXT NOT NULL DEFAULT 'pending',
-                error       TEXT
-            );
-            CREATE INDEX IF NOT EXISTS idx_scheduled_status ON scheduled_messages(status, send_at);
-            -- signal-cli's sendPollVote requires a "vote-count" that must increase by 1
-            -- each time this account votes on a given poll (identified by the poll
-            -- message's author+timestamp, not a separate poll ID — signal-cli has none).
-            CREATE TABLE IF NOT EXISTS poll_votes (
-                poll_author    TEXT NOT NULL,
-                poll_timestamp INTEGER NOT NULL,
-                vote_count     INTEGER NOT NULL,
-                PRIMARY KEY (poll_author, poll_timestamp)
-            );
-        """)
-        # Migrate: add recipient column if upgrading from pre-1.1 schema
-        try:
-            conn.execute("ALTER TABLE messages ADD COLUMN recipient TEXT")
-        except sqlite3.OperationalError:
-            pass  # column already exists
-        # Migrate: optional incoming-message data (mentions, previews, polls, ...) as JSON
-        cols = {r["name"] for r in conn.execute("PRAGMA table_info(messages)")}
-        if "extras" not in cols:
-            conn.execute("ALTER TABLE messages ADD COLUMN extras TEXT")
-        # Migrate: when a scheduled message was claimed for sending (epoch seconds)
-        sched_cols = {r["name"] for r in conn.execute("PRAGMA table_info(scheduled_messages)")}
-        if "claimed_at" not in sched_cols:
-            try:
-                conn.execute("ALTER TABLE scheduled_messages ADD COLUMN claimed_at INTEGER")
-            except sqlite3.OperationalError as e:
-                if "duplicate column" not in str(e):
-                    raise  # otherwise another process added it first
-        # Indexes on recipient must be created after migration (column may have just been added)
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_messages_recipient ON messages(recipient)"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_messages_recipient_ts ON messages(recipient, timestamp)"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_messages_unread "
-            "ON messages(is_read, sender, timestamp) WHERE is_read = 0"
-        )
+
+    def setup():
+        with _db(immediate=True) as conn:
+            _write_schema(conn)
+
+    _retry_busy(setup)
+    try:
+        _retry_busy(_migrate)
+    except Exception as e:  # nothing was changed; the store works as before and a later start retries
+        logger.warning("could not merge duplicate messages in %s, leaving them: %s", DB_PATH, e)
     _initialized_paths.add(db_key)
 
 
+# ── 1.45.0 migration: one row per message ────────────────────────────────────
+
+_SCHEMA_VERSION = 1
+
+
+def _find_twins(conn: sqlite3.Connection) -> list[tuple[sqlite3.Row, sqlite3.Row]]:
+    """(keep, drop) pairs: an MCP send ("sent_..." id) and the same message stored once more
+    from another source -- same time, sender, conversation and text. The older row is kept."""
+    rows = conn.execute(
+        "SELECT rowid AS row_no, * FROM messages WHERE timestamp IN"
+        " (SELECT timestamp FROM messages WHERE substr(id, 1, 5) = 'sent_')"
+        " ORDER BY timestamp, rowid"
+    ).fetchall()
+    pairs, used = [], set()
+    by_time: dict[int, list[sqlite3.Row]] = {}
+    for row in rows:
+        by_time.setdefault(row["timestamp"], []).append(row)
+    for group in by_time.values():
+        others = [r for r in group if not r["id"].startswith("sent_")]
+        for sent in (r for r in group if r["id"].startswith("sent_")):
+            for other in others:
+                if (other["id"] not in used and other["sender"] == sent["sender"]
+                        and other["body"].strip() == sent["body"].strip()
+                        and _same_message(conn, (sent["sender"], sent["recipient"], sent["group_id"], sent["body"]),
+                                          (other["sender"], other["recipient"], other["group_id"],
+                                           other["body"]), "")):
+                    used.add(other["id"])
+                    pairs.append(tuple(sorted((sent, other), key=lambda r: r["row_no"])))
+                    break
+    return pairs
+
+
+def _backup_path() -> Path:
+    return DB_PATH.with_name(DB_PATH.name + ".pre-1.45.bak")
+
+
+def _after_user_delete(conn: sqlite3.Connection, covered=None) -> None:
+    """Call inside the deleting transaction: what the user removed must not survive or come back."""
+    _remove_side_copies(covered)
+    # Signal Desktop still has the messages; its sync must not import them again (see sync_from_desktop)
+    conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES ('desktop_deleted_at', ?)",
+                 (str(int(time.time() * 1000)),))
+    conn.execute("INSERT OR REPLACE INTO meta (key, value)"
+                 " SELECT 'desktop_delete_floor', value FROM meta WHERE key = 'desktop_last_received'")
+
+
+def failed_envelopes_lock():
+    """Held for every read and write of the set-aside envelopes. Taken before the database,
+    never inside a transaction."""
+    path = _config.FAILED_ENVELOPES_FILE
+    return _config.file_lock(path.with_name(path.name + ".lock"), wait=_FILE_WAIT, record_pid=False)
+
+
+def _forget_aliases(conn: sqlite3.Connection, name: str | None = None) -> None:
+    """Forget which number and UUID are one account: all of them, or the pair *name* is in."""
+    conn.execute("DELETE FROM meta WHERE substr(key, 1, 6) = 'alias:' AND (? IS NULL OR key = ? OR value = ?)",
+                 (name, f"alias:{(name or '').lower()}", name))
+
+
+def rewrite_failed_envelopes(lines: list[bytes]) -> None:
+    """Replace the file of set-aside envelopes, owner-only; no lines removes it."""
+    path = _config.FAILED_ENVELOPES_FILE
+    if not lines:
+        path.unlink(missing_ok=True)
+        return
+    fd, part = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")  # 0600
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(b"".join(line + b"\n" for line in lines))
+        os.replace(part, path)
+    finally:
+        Path(part).unlink(missing_ok=True)
+
+
+def _envelope_of(line: bytes) -> tuple[dict, dict]:
+    """(envelope data, message) of a set-aside line; raises if it can't be read."""
+    data = json.loads(line)
+    data = data.get("envelope", data)
+    sent = (data.get("syncMessage") or {}).get("sentMessage")
+    message = sent or data.get("editMessage") or data.get("dataMessage") or {}
+    if edit := message.get("editMessage") or (message if "targetSentTimestamp" in message else None):
+        message = (edit.get("dataMessage") or {}) | {k: v for k, v in message.items() if k.startswith("destination")}
+    return data, message
+
+
+def _in_conversation(line: bytes, recipient: str, own_number: str) -> bool:
+    """Whether a set-aside line belongs to what deleting *recipient* covers (see _conversation_where).
+    One holding a message whose conversation can't be told counts: better dropped than kept."""
+    try:
+        data, message = _envelope_of(line)
+        if group := (message.get("groupInfo") or {}).get("groupId"):
+            return group == recipient
+        sync = "syncMessage" in data
+        source, keys = ((message, ("destination", "destinationNumber", "destinationUuid")) if sync
+                        else (data, ("source", "sourceNumber", "sourceUuid")))
+        names = [name for key in keys if (name := source.get(key))]
+        if not names:
+            return bool(message)
+        return (sync or recipient != own_number) and recipient in names
+    except (ValueError, AttributeError):  # cut off: only a group it names can rule it out
+        group = re.search(rb'"groupId"\s*:\s*"([^"]*)"', line)
+        return not group or group[1] == recipient.encode()
+
+
+def _older_than(line: bytes, cutoff_ms: int) -> bool:
+    """Whether a prune covers a set-aside line; one holding a message of unknown age counts."""
+    try:
+        data, message = _envelope_of(line)
+        if timestamp := message.get("timestamp") or data.get("timestamp"):
+            return timestamp < cutoff_ms
+        return bool(message)
+    except (ValueError, AttributeError, TypeError):  # cut off
+        timestamp = re.search(rb'"timestamp"\s*:\s*(\d+)', line)
+        return not timestamp or int(timestamp[1]) < cutoff_ms
+
+
+def _drop_set_aside(covered) -> None:
+    """Remove the set-aside envelopes a delete covers."""
+    path = _config.FAILED_ENVELOPES_FILE
+    if not path.exists():
+        return
+    lines = path.read_bytes().splitlines()
+    kept = [line for line in lines if not covered(line)]
+    if len(kept) < len(lines):
+        rewrite_failed_envelopes(kept)
+
+
+def _remove_side_copies(covered=None) -> None:
+    """Message text kept outside the database must not outlive what the user deletes: the copy
+    made before the merge, and the envelopes that could not be processed (of these only the
+    *covered* ones, if given)."""
+    path = _backup_path()
+    failed = _config.FAILED_ENVELOPES_FILE
+    for file in (path, path.with_name(path.name + ".tmp"), *failed.parent.glob(failed.name + ".*.tmp")):
+        file.unlink(missing_ok=True)
+    if covered:
+        _drop_set_aside(covered)
+    else:
+        failed.unlink(missing_ok=True)
+
+
+def _write_backup(path: Path) -> None:
+    """Copy the database to *path*, owner-only. Appears under that name only once it is complete."""
+    part = path.with_name(path.name + ".tmp")
+    part.unlink(missing_ok=True)
+    os.close(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))  # VACUUM fills an empty file
+    # a second connection: VACUUM can't run inside the transaction that holds the write lock
+    source = sqlite3.connect(str(DB_PATH))
+    try:
+        source.execute("VACUUM INTO ?", (str(part),))
+    finally:
+        source.close()
+    with open(part, "rb+") as f:
+        os.fsync(f.fileno())
+    os.replace(part, path)
+    logger.warning("saved a copy of the message store to %s before merging duplicate messages; "
+                   "deleting or pruning messages removes it", path)
+
+
+def _back_up_before_delete(doomed: list[sqlite3.Row]) -> None:
+    """Make sure every row about to be deleted is in the backup; an existing one is never replaced."""
+    path = _backup_path()
+    if not path.exists():
+        _write_backup(path)
+        return
+    backup = sqlite3.connect(str(path))
+    try:
+        for row in doomed:
+            if not backup.execute("SELECT 1 FROM messages WHERE id = ? AND body = ?",
+                                  (row["id"], row["body"])).fetchone():
+                raise ValueError(f"{path} is from another state of the database; move it away to merge")
+    finally:
+        backup.close()
+
+
+def _merge_twin(conn: sqlite3.Connection, keep: sqlite3.Row, drop: sqlite3.Row) -> None:
+    """Move what only *drop* has onto *keep*, then delete *drop*."""
+    extras = json.loads(drop["extras"] or "{}") | json.loads(keep["extras"] or "{}")
+    conn.execute(
+        "UPDATE messages SET recipient = ?, quote_id = ?, extras = ?, is_read = ? WHERE id = ?",
+        (keep["recipient"] or drop["recipient"], keep["quote_id"] or drop["quote_id"],
+         json.dumps(extras) if extras else None, max(keep["is_read"], drop["is_read"]), keep["id"]),
+    )
+    attachments = [Attachment(**dict(row)) for row in conn.execute(
+        "SELECT content_type, filename, local_path, size FROM attachments WHERE message_id = ?", (drop["id"],))]
+    conn.execute("DELETE FROM attachments WHERE message_id = ?", (drop["id"],))
+    _add_attachments(conn, keep["id"], attachments)
+    conn.execute("DELETE FROM messages WHERE id = ?", (drop["id"],))
+
+
+def _migrate() -> None:
+    with _db(immediate=True) as conn:
+        # checked under the lock: another process may have just done it
+        if conn.execute("PRAGMA user_version").fetchone()[0] >= _SCHEMA_VERSION:
+            return
+        twins = _find_twins(conn)
+        if twins:
+            _back_up_before_delete([drop for _, drop in twins])
+            for keep, drop in twins:
+                _merge_twin(conn, keep, drop)
+        conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
+
+
 def _extras_json(msg: Message) -> str | None:
-    return json.dumps(msg.extras) if msg.extras else None
+    # the disappearing timer has no column of its own
+    timer = {"expires_in_seconds": msg.expires_in_seconds} if msg.expires_in_seconds else {}
+    extras = timer | msg.extras
+    return json.dumps(extras) if extras else None
 
 
-def save_message(msg: Message) -> bool:
-    """Save a message. Returns True if new, False if already stored (duplicate id)."""
+# Identifiers that can prove two authors (or recipients) are different people: only two of one kind.
+_COMPARABLE = (
+    re.compile(r"\+\d+"),
+    re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"),
+)
+
+
+def _differ(a: str | None, b: str | None) -> bool:
+    return any(p.fullmatch(a or "") and p.fullmatch(b or "") and a.lower() != b.lower() for p in _COMPARABLE)
+
+
+_LONG_BODY = 1900  # bytes: Signal cuts a longer message's body at 2 KiB and attaches the whole text
+
+
+def _same_text(a: str | None, b: str | None) -> bool:
+    """Whether two bodies can be one message's: either is empty, or they differ only in whitespace,
+    Unicode form, mention placeholders or the cut of a long message."""
+    a, b = (" ".join(unicodedata.normalize("NFC", t or "").replace("\ufffc", " ").split()) for t in (a, b))
+    if not a or not b:
+        return True
+    short, long = sorted((a, b), key=len)
+    return short == long or (len(short.encode()) >= _LONG_BODY and long.startswith(short))
+
+
+def _same_author(conn: sqlite3.Connection, a: str | None, b: str | None, own_number: str) -> bool | None:
+    """True: two names of one account. False: of two. None: nothing tells (a number and a UUID
+    that no envelope has shown together)."""
+    a, b = (a or "").lower(), (b or "").lower()
+    if a and a == b or own_number and {a, b} <= {own_number, "me"}:
+        return True
+    if _differ(a, b):
+        return False
+    number, uuid = (a, b) if a.startswith("+") else (b, a)
+    if not (_COMPARABLE[0].fullmatch(number) and _COMPARABLE[1].fullmatch(uuid)):
+        return None
+    if known := conn.execute("SELECT value FROM meta WHERE key = ?", (f"alias:{uuid}",)).fetchone():
+        return known[0] == number
+    other = conn.execute("SELECT 1 FROM meta WHERE substr(key, 1, 6) = 'alias:' AND value = ?", (number,))
+    return False if other.fetchone() else None
+
+
+def save_alias(number: str | None, uuid: str | None) -> None:
+    """Remember that *number* and *uuid* name one account, as an envelope said."""
+    if not (number and uuid):
+        return
+    init_db()
+    with _db(immediate=True) as conn:
+        conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (f"alias:{uuid.lower()}", number))
+
+
+def _same_message(conn: sqlite3.Connection, a: tuple, b: tuple, own_number: str) -> str | None:
+    """Whether two (sender, recipient, group_id, body) with one timestamp are one message.
+
+    None: no. "certain": yes, sender and conversation are certainly the same. "text": taken for one
+    on the text alone, because a live capture names an author by number and a Signal Desktop import may
+    name the same one by UUID. One author needs no text: an edited message is still that message.
+    """
+    (a_from, a_to, a_group, a_body), (b_from, b_to, b_group, b_body) = a, b
+    if (a_group or None) != (b_group or None):
+        return None
+    if own_number and (a_from in (own_number, "me")) != (b_from in (own_number, "me")):
+        return None
+    author = _same_author(conn, a_from, b_from, own_number)
+    # a recipient is only set on what we sent
+    to = True if a_group or not (a_to and b_to) else _same_author(conn, a_to, b_to, own_number)
+    if author is False or to is False:
+        return None
+    if not (author and to) and not _same_text(a_body, b_body):
+        return None
+    return "certain" if author and to else "text"
+
+
+def _find_same(conn: sqlite3.Connection, msg: Message, own_number: str) -> tuple[str | None, bool]:
+    """(id of the row that already holds *msg* or None, whether sender and conversation are certain).
+
+    A row taken for it on the text alone does not count when *msg* brings files and either text is
+    empty: an empty text proves nothing, and the files may be somebody else's.
+    """
+    identity = (msg.sender, msg.recipient, msg.group_id, msg.body)
+    by_text = None
+    for row in conn.execute("SELECT id, sender, recipient, group_id, body FROM messages WHERE timestamp = ?",
+                            (int(msg.timestamp.timestamp() * 1000),)):
+        match = _same_message(conn, identity, tuple(row)[1:], own_number)
+        if match == "certain":
+            return row["id"], True
+        if match and not (msg.attachments and not ((msg.body or "").strip() and row["body"].strip())):
+            by_text = by_text or row["id"]
+    return by_text, False
+
+
+def stored_attachment_paths(msg: Message, own_number: str = "") -> set[str]:
+    """The files already recorded for the stored copy of *msg*, so they are not copied again."""
     init_db()
     with _db() as conn:
-        # Outgoing messages are always read; incoming start as unread
-        is_read = 1 if msg.recipient is not None else int(msg.is_read)
-        cur = conn.execute(
-            "INSERT OR IGNORE INTO messages"
-            " (id, sender, recipient, body, timestamp, group_id, quote_id, is_read, extras)"
-            " VALUES (?,?,?,?,?,?,?,?,?)",
-            (msg.id, msg.sender, msg.recipient, msg.body,
-             int(msg.timestamp.timestamp() * 1000),
-             msg.group_id, msg.quote_id, is_read, _extras_json(msg)),
+        if not (message_id := _find_same(conn, msg, own_number)[0]):
+            return set()
+        return {r["local_path"] for r in conn.execute(
+            "SELECT local_path FROM attachments WHERE message_id = ?", (message_id,)) if r["local_path"]}
+
+
+def _add_attachments(conn: sqlite3.Connection, message_id: str, attachments: list[Attachment]) -> None:
+    """Give a stored message the files another copy of it has (a Signal Desktop import has none).
+    A record counts as there when name, type and path agree; one without a path gets filled in."""
+    for att in attachments:
+        same = (message_id, att.content_type, att.filename)
+        if conn.execute(
+                "SELECT 1 FROM attachments WHERE message_id = ? AND content_type = ? AND filename = ?"
+                " AND (local_path IS ? OR ? IS NULL)", (*same, att.local_path, att.local_path)).fetchone():
+            continue
+        if att.local_path and conn.execute(
+                "UPDATE attachments SET local_path = ?, size = COALESCE(size, ?) WHERE id ="
+                " (SELECT id FROM attachments WHERE message_id = ? AND content_type = ? AND filename = ?"
+                " AND local_path IS NULL LIMIT 1)", (att.local_path, att.size, *same)).rowcount:
+            continue
+        conn.execute(
+            "INSERT INTO attachments (message_id, content_type, filename, local_path, size) VALUES (?,?,?,?,?)",
+            (*same, att.local_path, att.size))
+
+
+def _insert(conn: sqlite3.Connection, msg: Message, own_number: str) -> bool:
+    """Store *msg* unless it is already there; msg.id becomes the id it was stored under.
+
+    The caller holds the write lock, so nothing can slip in between the look-up and the insert.
+    """
+    ts = int(msg.timestamp.timestamp() * 1000)
+    stored, certain = _find_same(conn, msg, own_number)
+    if stored:
+        if certain:  # files only go where they certainly belong
+            _add_attachments(conn, stored, msg.attachments)
+        return False
+    new_id = msg.id
+    if new_id == str(ts):  # another message of this millisecond may hold it
+        n = 1
+        while conn.execute("SELECT 1 FROM messages WHERE id = ?", (new_id,)).fetchone():
+            n += 1
+            new_id = f"{ts}_{n}"
+    # Outgoing messages are always read; incoming start as unread
+    is_read = 1 if msg.recipient is not None else int(msg.is_read)
+    cur = conn.execute(
+        "INSERT OR IGNORE INTO messages"
+        " (id, sender, recipient, body, timestamp, group_id, quote_id, is_read, extras)"
+        " VALUES (?,?,?,?,?,?,?,?,?)",
+        (new_id, msg.sender, msg.recipient, msg.body, ts, msg.group_id, msg.quote_id, is_read,
+         _extras_json(msg)),
+    )
+    if cur.rowcount == 0:
+        return False  # duplicate id -- AFTER INSERT trigger did NOT fire, FTS unchanged
+    msg.id = new_id
+    if msg.attachments:
+        conn.executemany(
+            "INSERT INTO attachments"
+            " (message_id, content_type, filename, local_path, size) VALUES (?,?,?,?,?)",
+            [(new_id, att.content_type, att.filename, att.local_path, att.size) for att in msg.attachments],
         )
-        if cur.rowcount == 0:
-            return False  # duplicate — AFTER INSERT trigger did NOT fire, FTS unchanged
-        if msg.attachments:
-            conn.executemany(
-                "INSERT INTO attachments"
-                " (message_id, content_type, filename, local_path, size) VALUES (?,?,?,?,?)",
-                [
-                    (msg.id, att.content_type, att.filename, att.local_path, att.size)
-                    for att in msg.attachments
-                ],
-            )
     return True
 
 
-def save_messages_batch(messages: list[Message]) -> tuple[int, int]:
+def save_message(msg: Message, own_number: str = "") -> bool:
+    """Save a message. Returns True if new, False if already stored.
+
+    own_number: this account's number, which tells its own messages from everyone else's.
+    """
+    init_db()
+    with _db(immediate=True) as conn:
+        return _insert(conn, msg, own_number)
+
+
+def save_messages_batch(
+    messages: list[Message], own_number: str = "", inserted: list[Message] | None = None,
+) -> tuple[int, int]:
     """Save multiple messages in a single transaction. Returns (imported, skipped) counts.
 
-    Same INSERT OR IGNORE dedup semantics as save_message(), but avoids one
-    commit per message — used by bulk imports (e.g. Signal Desktop import)
-    where thousands of per-message commits would dominate runtime.
+    Same dedup as save_message(), but avoids one commit per message -- used by bulk imports
+    (e.g. Signal Desktop import) where thousands of per-message commits would dominate runtime.
+    inserted: if given, the messages that were new are appended to it.
     """
     if not messages:
         return 0, 0
     init_db()
-    imported = 0
-    skipped = 0
-    with _db() as conn:
-        for msg in messages:
-            is_read = 1 if msg.recipient is not None else int(msg.is_read)
-            cur = conn.execute(
-                "INSERT OR IGNORE INTO messages"
-                " (id, sender, recipient, body, timestamp, group_id, quote_id, is_read, extras)"
-                " VALUES (?,?,?,?,?,?,?,?,?)",
-                (msg.id, msg.sender, msg.recipient, msg.body,
-                 int(msg.timestamp.timestamp() * 1000),
-                 msg.group_id, msg.quote_id, is_read, _extras_json(msg)),
-            )
-            if cur.rowcount == 0:
-                skipped += 1
-                continue
-            imported += 1
-            if msg.attachments:
-                conn.executemany(
-                    "INSERT INTO attachments"
-                    " (message_id, content_type, filename, local_path, size) VALUES (?,?,?,?,?)",
-                    [
-                        (msg.id, att.content_type, att.filename, att.local_path, att.size)
-                        for att in msg.attachments
-                    ],
-                )
-    return imported, skipped
+    with _db(immediate=True) as conn:
+        new = [msg for msg in messages if _insert(conn, msg, own_number)]
+    if inserted is not None:
+        inserted += new
+    return len(new), len(messages) - len(new)
 
 
 def _conversation_where(recipient: str, own_number: str = "") -> tuple[str, list]:
@@ -359,18 +748,22 @@ def get_message_body(timestamp_ms: int, sender: str) -> str | None:
     return row["body"] if row else None
 
 
-def update_message_body(target_timestamp_ms: int, new_body: str, sender: str | None = None) -> None:
-    """Update a stored message's body after an edit. Also syncs FTS index.
+def update_message_body(
+    target_timestamp_ms: int, new_body: str, sender: str | list[str | None] | None = None,
+) -> bool:
+    """Update a stored message's body after an edit. Also syncs FTS index. True if it was found.
 
-    sender: if provided, restricts the update to messages from this sender, preventing
+    sender: the author's identifier(s); restricts the update to that author, preventing
     accidental collision when two messages have the same millisecond timestamp.
     """
+    senders = [s for s in (sender if isinstance(sender, list) else [sender]) if s]
     init_db()
-    with _db() as conn:
-        if sender:
+    with _db(immediate=True) as conn:
+        if senders:
             row = conn.execute(
-                "SELECT rowid, id, sender, body FROM messages WHERE timestamp = ? AND sender = ?",
-                (target_timestamp_ms, sender),
+                "SELECT rowid, id, sender, body FROM messages"
+                f" WHERE timestamp = ? AND sender IN ({','.join('?' * len(senders))})",
+                (target_timestamp_ms, *senders),
             ).fetchone()
         else:
             # No sender to disambiguate: only proceed if exactly one message shares
@@ -383,7 +776,7 @@ def update_message_body(target_timestamp_ms: int, new_body: str, sender: str | N
             ).fetchall()
             row = rows[0] if len(rows) == 1 else None
         if not row:
-            return
+            return False
         conn.execute("UPDATE messages SET body = ? WHERE id = ?", (new_body, row["id"]))
         # Sync FTS: remove stale entry, insert updated
         conn.execute(
@@ -394,6 +787,7 @@ def update_message_body(target_timestamp_ms: int, new_body: str, sender: str | N
             "INSERT INTO messages_fts(rowid, id, body, sender) VALUES (?, ?, ?, ?)",
             (row["rowid"], row["id"], new_body, row["sender"]),
         )
+    return True
 
 
 def mark_deleted(target_timestamp_ms: int | None, senders: list, flag: dict) -> bool:
@@ -406,7 +800,7 @@ def mark_deleted(target_timestamp_ms: int | None, senders: list, flag: dict) -> 
     if not target_timestamp_ms or not senders:
         return False
     init_db()
-    with _db() as conn:
+    with _db(immediate=True) as conn:
         ph = ",".join("?" * len(senders))
         row = conn.execute(
             f"SELECT id, extras FROM messages WHERE timestamp = ? AND sender IN ({ph})",
@@ -532,8 +926,13 @@ def count_conversation(
 def clear_store() -> int:
     """Delete ALL locally stored messages and attachments. Returns count deleted."""
     init_db()
-    with _db() as conn:
+    with failed_envelopes_lock(), _db(immediate=True) as conn:
+        _forget_aliases(conn)
         count = conn.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+        if count == 0:  # "everything" still covers the copies; the sync marks stay
+            _remove_side_copies()
+            return 0
+        _after_user_delete(conn)
         conn.execute("DELETE FROM attachments")
         conn.execute("DELETE FROM messages")
         # Rebuild FTS index (content table is now empty)
@@ -546,10 +945,16 @@ def delete_conversation_messages(recipient: str, own_number: str = "") -> int:
     init_db()
     _where, params = _conversation_where(recipient, own_number)
     params = tuple(params)
-    with _db() as conn:
+    with failed_envelopes_lock(), _db(immediate=True) as conn:
+        _forget_aliases(conn, recipient)
         count = conn.execute(f"SELECT COUNT(*) FROM messages WHERE {_where}", params).fetchone()[0]
+        def covered(line: bytes) -> bool:
+            return _in_conversation(line, recipient, own_number)
+
         if count == 0:
+            _drop_set_aside(covered)
             return 0
+        _after_user_delete(conn, covered)
         conn.execute(
             f"DELETE FROM attachments WHERE message_id IN (SELECT id FROM messages WHERE {_where})",
             params,
@@ -653,12 +1058,17 @@ def prune_old_messages(days: int = 180) -> int:
         raise ValueError("days must be a positive integer")
     init_db()
     cutoff_ms = int((datetime.now().timestamp() - days * 86400) * 1000)
-    with _db() as conn:
+    with failed_envelopes_lock(), _db(immediate=True) as conn:
         count = conn.execute(
             "SELECT COUNT(*) FROM messages WHERE timestamp < ?", (cutoff_ms,)
         ).fetchone()[0]
+        def covered(line: bytes) -> bool:
+            return _older_than(line, cutoff_ms)
+
         if count == 0:
+            _drop_set_aside(covered)
             return 0
+        _after_user_delete(conn, covered)
         conn.execute(
             "DELETE FROM attachments WHERE message_id IN (SELECT id FROM messages WHERE timestamp < ?)",
             (cutoff_ms,),
@@ -722,6 +1132,7 @@ def _rows_to_messages(conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> list
     cols = rows[0].keys()
     has_recipient = "recipient" in cols
     has_extras = "extras" in cols
+    extras = [json.loads(r["extras"]) if has_extras and r["extras"] else {} for r in rows]
     return [
         Message(
             id=r["id"],
@@ -733,9 +1144,10 @@ def _rows_to_messages(conn: sqlite3.Connection, rows: list[sqlite3.Row]) -> list
             quote_id=r["quote_id"],
             is_read=bool(r["is_read"]),
             attachments=att_map.get(r["id"], []),
-            extras=json.loads(r["extras"]) if has_extras and r["extras"] else {},
+            expires_in_seconds=extra.get("expires_in_seconds"),
+            extras=extra,
         )
-        for r in rows
+        for r, extra in zip(rows, extras)
     ]
 
 
@@ -836,6 +1248,14 @@ def claim_scheduled_message(row_id: int) -> bool:
         return cur.rowcount == 1
 
 
+def release_scheduled_claim(row_id: int) -> None:
+    """Give a claimed job back (sending -> pending). Only for a send that never left this machine."""
+    init_db()
+    with _db() as conn:
+        conn.execute("UPDATE scheduled_messages SET status = 'pending', claimed_at = NULL"
+                     " WHERE id = ? AND status = 'sending'", (row_id,))
+
+
 def fail_stale_scheduled_claims(skip_ids=()) -> list[dict]:
     """Mark jobs whose sender died mid-send as failed. Returns [{"id", "error"}] for them.
 
@@ -896,7 +1316,7 @@ def cancel_scheduled_message(row_id: int) -> bool:
 def get_and_increment_vote_count(poll_author: str, poll_timestamp: int) -> int:
     """Return the next vote-count for a poll (1 on first vote, +1 each re-vote)."""
     init_db()
-    with _db() as conn:
+    with _db(immediate=True) as conn:
         row = conn.execute(
             "SELECT vote_count FROM poll_votes WHERE poll_author = ? AND poll_timestamp = ?",
             (poll_author, poll_timestamp),

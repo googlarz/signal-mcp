@@ -129,7 +129,7 @@ async def ask(text: str) -> str | None:
 
 async def _show(text: str) -> str | None:
     unavailable = (
-        "SIGNAL_MCP_CONFIRM_SENDS is on, but this MCP client cannot ask you for approval and the "
+        "This needs your approval, but this MCP client cannot ask you for it and the "
         f"macOS dialog could not be shown, so {_NOTHING}"
     )
     unanswered = f"The approval dialog was not answered within {SECONDS} seconds; {_NOTHING}"

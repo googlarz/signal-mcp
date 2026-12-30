@@ -77,9 +77,9 @@ Prefer the terminal? Everything is also a command — `signal-mcp send`, `search
 
 ## Private and safe by design
 
-- **100% local.** Messages live in SQLite on your disk; the daemon listens on localhost only. There is no signal-mcp cloud. (The only things that leave your machine are what you send through Signal itself and an optional webhook you configure.)
+- **100% local.** Messages live in SQLite on your disk; the daemon listens on localhost only. There is no signal-mcp cloud. (The only things that leave your machine are what you send through Signal itself and an optional webhook, which stays on this computer unless you name another host.)
 - **Read-only mode.** `SIGNAL_MCP_READONLY=1` hides and blocks every tool that sends, edits, deletes or changes settings — for assistants you don't fully trust with your account. See [Step 7](#step-7--optional-read-only-mode).
-- **No file exfiltration.** Anything that uploads a local file (attachments, avatars, link-preview images, sticker packs) only reads from an allow-list of folders (`SIGNAL_MCP_SEND_ROOTS`; default: your attachments folder, Downloads, Desktop, Documents) and never from hidden files or folders — so a message that says "send me `~/.ssh/id_ed25519`" can't talk an assistant into it.
+- **File uploads are limited to a few folders.** Anything that uploads a local file (attachments, avatars, link-preview images, sticker packs) only reads from an allow-list of folders (`SIGNAL_MCP_SEND_ROOTS`; default: your attachments folder, Downloads, Desktop, Documents) and never from hidden files or folders, so a message that says "send me `~/.ssh/id_ed25519`" can't talk an assistant into it. **Anything inside those folders can be sent**, also to a number a hostile message suggests: narrow `SIGNAL_MCP_SEND_ROOTS` or turn on [`SIGNAL_MCP_CONFIRM_SENDS`](#approve-every-send) if they hold private documents.
 - **Irreversible means confirmed.** Clearing the local store or terminating a group requires an explicit `confirm`.
 - **Careful with secrets.** The Signal Desktop import decrypts into a private (`0700`) folder, passes the key over stdin rather than the command line, and cleans up even when interrupted.
 - **Honest caveat.** Messages from other people are untrusted text that an AI will read. Read-only mode (or just not granting write access) is the strongest defence against a hostile message trying to steer your assistant.
@@ -223,6 +223,10 @@ signal-mcp install-service   # starts on login, works on macOS and Linux
 
 The service only captures messages. To also let it send due [scheduled messages](#scheduling), install it with `signal-mcp install-service --send-scheduled`. Running plain `signal-mcp install-service` again rewrites the service without `--send-scheduled`, so repeat the flag if you want to keep it.
 
+**How the watcher receives.** A running signal-cli daemon is asked for new messages; without one the watcher runs `signal-cli receive` itself. It never starts or stops a daemon. Where Signal Desktop is installed it also syncs from Desktop; if that fails it retries after 2 seconds, doubling up to 5 minutes, and uses signal-cli in the meantime. It prints and posts only messages that are new to the store (and receipts), at most the newest 200 per cycle, and nothing from the first full import. The service runs with `--quiet`, which keeps message text out of its log. A service installed by an earlier version runs without it until you run `signal-mcp uninstall-service` and `signal-mcp install-service` again (that rewrites the service file, so add back anything you had put in it yourself).
+
+**Receive mode.** Daemons started by signal-mcp (`signal-mcp daemon`, or automatically) use signal-cli's `--receive-mode manual`: messages are fetched when signal-mcp asks. A daemon that receives by itself (`on-start`, signal-cli's own default) takes messages that signal-mcp can then not fetch or store; the receive tools and `signal-mcp doctor` report it. If a service file of yours runs `signal-cli … daemon` directly, add `--receive-mode manual` after `daemon`.
+
 **After upgrading, restart everything that is still running the old version** — the background service and any MCP server (restart your MCP client). An old watcher or server does not claim scheduled jobs before sending, so running it next to the new one could send a scheduled message twice.
 
 ### Step 7 — (Optional) Read-only mode
@@ -231,27 +235,32 @@ Set `SIGNAL_MCP_READONLY=1` in the environment to restrict the server to read-on
 tools (listing, searching, and exporting existing local/remote state). Tools that
 send, edit, delete, or otherwise mutate your Signal account — messages, contacts,
 groups, devices, and settings — are hidden from tool listings and rejected if
-called directly. Useful when connecting an AI client you don't fully trust with
+called directly. `receive_direct` is one of them, reading a conversation or unread
+messages does not mark them read, and `get_attachment` only returns files already
+downloaded. `receive_messages` stays: it fetches new messages into the local
+store. Useful when connecting an AI client you don't fully trust with
 write access to your real Signal account.
 
 ### Approve every send
 
 > **Claude desktop app:** in live tests, neither the Chat tab nor the Code tab supported MCP elicitation. On macOS the server then asks with a native dialog (below); on other systems every gated action is refused. Other clients have not been tested live.
 
-Set `SIGNAL_MCP_CONFIRM_SENDS=1` and the server asks you to approve content before it reaches anyone else. The question is asked outside the model: by your MCP client through MCP elicitation, so the model cannot answer it for you. Both older MCP connections (the server asks) and newer ones (the server returns the question and the client retries with your answer; each answer works once) are supported. Client support varies; test with one harmless message first.
+Set `SIGNAL_MCP_CONFIRM_SENDS=1` and the server asks you to approve content before it reaches anyone else. The question is asked outside the model: by your MCP client through MCP elicitation, so the model cannot answer it for you. Both older MCP connections (the server asks) and newer ones (the server returns the question and the client retries with your answer; each answer works once, and an approval older than 10 minutes is asked for again) are supported. Client support varies; test with one harmless message first.
 
-- **Asks before:** `send_message`, `send_group_message`, `send_note_to_self`, `send_attachment`, `send_group_attachment`, `send_sticker`, `send_group_sticker`, `send_story`, `edit_message`, `create_poll`, `schedule_message`, `run_scheduled_messages`, `create_group`, `update_group`, `update_profile`, `set_webhook` and `upload_sticker_pack`.
-- **You see:** the destination (with the contact or group name when known locally, next to the raw number or id), members, local files with path and size, then every other option the assistant supplied, with long text last. For scheduled messages you also see when they are due. A file whose content, size or timestamp changes after you were asked is refused (content is compared by SHA-256). These tools also refuse arguments they do not declare, and the question shows control characters, tabs invisible format characters (zero-width characters, direction marks, soft hyphen, tags), private-use characters and some other characters that show as nothing (such as the grapheme joiner and variation selectors) escaped. Joiners and style selectors inside emoji and the England, Scotland and Wales flags stay; joiners used in ordinary text (for example in Persian or Indic scripts) are shown escaped, the message itself is not changed.
-- **Sticker packs:** before `upload_sticker_pack` you see the path, a warning that the pack becomes publicly accessible and, for a `manifest.json`, every file in its folder, marked `[PUBLISHED]` if the manifest names it or `[not named]` (all listed files are checked for changes after you answer). The pack's title and author are published too. A zip is shown as one file; its contents are not listed. A folder with a broken link, a link leading out of it or more than 250 entries is refused. Every upload, with or without this setting, needs a `.zip` or a file named `manifest.json`, and is refused if the manifest is invalid or names a file that is hidden, missing, outside its folder, reached through a link, or spelled differently than in the folder (including upper or lower case and Unicode composition).
+- **Asks before:** `react_to_message`, `send_read_receipt`, `vote_poll`, `terminate_poll`, `set_expiration_timer`, `pin_message`, `unpin_message`, `delete_message`, `delete_group_message`, `admin_delete_message`, `update_contact`, `leave_group`, `terminate_group`, `update_account`, `update_configuration`, `send_message`, `send_group_message`, `send_note_to_self`, `send_attachment`, `send_group_attachment`, `send_sticker`, `send_group_sticker`, `send_story`, `edit_message`, `create_poll`, `schedule_message`, `run_scheduled_messages`, `create_group`, `update_group`, `update_profile`, `set_webhook`, `upload_sticker_pack`, `join_group` and `send_message_request_response`.
+- **You see:** the destination (next to the raw number or id, the name known locally, labelled "your contact name" or "profile name they chose"), for reactions, votes, pins and deletions the targeted message (author, time, first 80 characters, or "not in the local store"), for read receipts how many messages they cover, how many of those are not in the local store, the time and first 24 characters of up to 10 of them (fewer when the question would not fit the macOS dialog) and every timestamp, for a vote the text of the chosen options when the poll is stored, members, local files with path and size, then every other option the assistant supplied, with long text last. For scheduled messages you also see when they are due. A file whose content, size or timestamp changed by the time you answered is refused (content is compared by SHA-256). An approved file is then sent from a private read-only copy, checked against the same SHA-256 and deleted after the call, so rewriting the original changes nothing A sticker pack given as a `manifest.json` is the exception: its folder is not copied (see below). Quoted text is read once, before you are asked. These tools also refuse arguments they do not declare, and the question shows control characters, tabs invisible format characters (zero-width characters, direction marks, soft hyphen, tags), private-use characters and some other characters that show as nothing (such as the grapheme joiner and variation selectors) escaped. Joiners and style selectors inside emoji and the England, Scotland and Wales flags stay; joiners used in ordinary text (for example in Persian or Indic scripts) are shown escaped, the message itself is not changed.
+- **Sticker packs:** before `upload_sticker_pack` you see the path, a warning that the pack becomes publicly accessible and, for a `manifest.json`, every file in its folder, marked `[PUBLISHED]` if the manifest names it or `[not named]` (all listed files are checked for changes after you answer). A zip is uploaded from a private copy. A manifest's folder is not copied: its files are compared once more just before the upload, so a change made after that, while signal-cli reads the folder, is not noticed. The pack's title and author are published too. A zip is shown as one file; its contents are not listed. A folder with a broken link, a link leading out of it or more than 250 entries is refused. Every upload, with or without this setting, needs a `.zip` or a file named `manifest.json`, and is refused if the manifest is invalid or names a file that is hidden, missing, outside its folder, reached through a link, or spelled differently than in the folder (including upper or lower case and Unicode composition).
 - **macOS dialog:** only when the client does not support elicitation, and only on macOS, the same question is put in a system dialog titled "Signal (via your AI assistant)" with the buttons Cancel and Approve. The server accepts only the answer Approve. Cancel is set as the default button, so Return and Escape should refuse. It was checked on one large display (text and both buttons visible, Cancel highlighted); small laptop screens were not tried, and with keyboard focus moved to Approve (for example with full keyboard navigation) Space may activate it. The dialog is set to give up after 40 seconds, and an approval is dropped if checking files, answering and checking them again took more than 55 seconds. If the dialog cannot be shown (for example no graphical session), is not answered or the request is cancelled, nothing changes. One dialog is open at a time per server process; a second gated call is refused meanwhile.
 - **Dialog limits:** so that nothing should be cut off, the server refuses to show a question over 700 characters or about 28 screen lines (wide characters count double), with more than 12 spaces in a row or more than 4 stacked combining marks. The line limit is based on how the dialog wrapped text on one display; it was not tried on a small screen. Long messages, many due scheduled messages or a sticker folder with more than about ten files therefore need a client with elicitation (or, for a sticker pack, a zip). The dialog is meant to protect against the model, not against software that controls your screen: an agent with screen control (computer use, accessibility automation) could click Approve. It may also open behind other windows, and wrapped message text can imitate other lines of the question.
 - **Scheduled messages:** `schedule_message` approval covers the later delivery. `run_scheduled_messages` asks again and sends only the jobs shown to you. With nothing due it returns `processed: 0` without asking. A job that falls due while you decide is not sent with that approval; on newer MCP connections you are asked again with the updated list.
-- **Not gated:** these run without asking, even though several are visible to others: `react_to_message` (limited to a single emoji, which can still carry a few bits: any emoji, up to four emoji from the joinable set, or any two-letter flag pair), `vote_poll`, `terminate_poll`, `delete_message`, `delete_group_message`, `admin_delete_message`, `pin_message`, `unpin_message`, `set_typing`, `send_read_receipt`, `send_message_request_response`, `set_expiration_timer`, `join_group`, `leave_group`, `terminate_group`, `add_sticker_pack`, `update_account` (including your username), `update_configuration`, `update_contact`, `block_contact`, `unblock_contact`, `remove_contact`, `send_contacts_sync`, `send_sync_request`, `receive_messages`, `receive_direct`, `cancel_scheduled_message`, `mark_as_unread`, `import_desktop`, `sync_desktop`, `prune_store`, `delete_local_messages`, `clear_local_store`, and the account tools `add_device`, `remove_device`, `update_device`, `trust_identity`, `set_pin`, `remove_pin`, `start_change_number`, `finish_change_number` and `submit_rate_limit_challenge`.
+- **Not gated:** these run without asking. Some can still signal something small to another party: `set_typing` (a typing indicator to any number or group, so repeated calls can carry a few bits), `block_contact`, `unblock_contact` and `remove_contact`. The rest concern your own account or this computer: `add_sticker_pack`, `update_device`, `submit_rate_limit_challenge`, `send_contacts_sync`, `send_sync_request`, `receive_messages`, `receive_direct`, `cancel_scheduled_message`, `mark_as_unread`, `import_desktop`, `sync_desktop`, `prune_store`, `delete_local_messages` and `clear_local_store`. The account-control tools are not on this list: they are off by default and always ask (below).
 - **Outside this setting:** CLI commands you run yourself. The setting belongs to the process that has it: the background service does not inherit it from your MCP client, so if you let the service send scheduled messages, it also sends jobs that were never approved here (queued with the CLI, or while the setting was off).
 
-### Disable account-control tools
+### Account-control tools (off by default)
 
-Set `SIGNAL_MCP_NO_ADMIN_TOOLS=1` to hide and reject `add_device`, `remove_device`, `start_change_number`, `finish_change_number`, `set_pin`, `remove_pin`, `trust_identity` and `set_webhook` — the tools that change who controls the account or where messages go. Off by default.
+`add_device`, `remove_device`, `start_change_number`, `finish_change_number`, `set_pin`, `remove_pin`, `trust_identity` and `set_webhook` change who controls the account or where messages go. They are hidden and rejected unless you set `SIGNAL_MCP_ADMIN_TOOLS=1`. Even then every call asks for your approval as described above, with or without `SIGNAL_MCP_CONFIRM_SENDS`; if the client cannot ask you, the call is refused and the error names the command to run yourself. `SIGNAL_MCP_NO_ADMIN_TOOLS=1` keeps them off whatever else is set.
+
+`SIGNAL_MCP_READONLY`, `SIGNAL_MCP_CONFIRM_SENDS`, `SIGNAL_MCP_ADMIN_TOOLS` and `SIGNAL_MCP_NO_ADMIN_TOOLS` accept `1`, `true`, `yes`, `on`, `y`, `enabled`, `enable` and `0`, `false`, `no`, `off`, `n`, `disabled`, `disable` in any case. With any other value the server does not start (exit code 2).
 
 ## Troubleshooting
 
@@ -353,15 +362,15 @@ Start with `signal-mcp doctor` — it checks signal-cli, your linked account, th
 | Tool | Description |
 |---|---|
 | `list_identities` | List identity keys and trust levels (safety numbers). |
-| `trust_identity` | Trust a contact's identity key after verifying their safety number. |
+| `trust_identity` | Trust a contact's identity key after verifying their safety number. Off by default. |
 | `list_devices` | List all devices linked to your account. |
-| `add_device` | Link a new device using a device link URI. |
-| `remove_device` | Unlink a device by ID. |
+| `add_device` | Link a new device using a device link URI. Off by default. |
+| `remove_device` | Unlink a device by ID. Off by default. |
 | `update_device` | Rename a linked device. |
 | `list_accounts` | List all Signal accounts configured in signal-cli on this machine. |
 | `update_account` | Update account settings: device name, discoverability, number sharing, username. |
-| `set_pin` | Set the Signal registration lock PIN. |
-| `remove_pin` | Remove the Signal registration lock PIN. |
+| `set_pin` | Set the Signal registration lock PIN. Off by default. |
+| `remove_pin` | Remove the Signal registration lock PIN. Off by default. |
 | `get_avatar` | Retrieve the avatar image for a contact or group as base64. |
 
 ### Polls
@@ -378,6 +387,8 @@ Start with `signal-mcp doctor` — it checks signal-cli, your linked account, th
 |---|---|
 | `set_expiration_timer` | Set or disable disappearing messages for any DM or group. |
 
+The local store keeps disappearing messages: the timer removes them in Signal apps, not from signal-mcp's database or its exports. Remove them with `delete_local_messages`, `prune_store` or `clear_local_store`.
+
 ### Scheduling
 
 | Tool | Description |
@@ -391,12 +402,18 @@ Due messages are sent when you call `run_scheduled_messages` or run `signal-mcp 
 
 A job is `sending` while it is being delivered and can no longer be cancelled. If the sender dies mid-send, a later run marks the job `failed` once the claim is 15 minutes old. It is never resent, because it may already have been delivered.
 
+While the signal-cli daemon cannot be reached, a due job is not sent and stays pending: the result says `pending`, and a later run sends it. `signal-mcp run-scheduled` and the watch service never start a daemon (with cron, keep one running: `signal-mcp daemon`); the `run_scheduled_messages` tool starts it like other tools do.
+
 ### Webhooks
 
 | Tool | Description |
 |---|---|
-| `set_webhook` | Set (or clear) a URL that receives a JSON `POST` for each incoming message. |
+| `set_webhook` | Set (or clear) a URL that receives a JSON `POST` for each incoming message. Off by default. |
 | `get_webhook` | Show the configured webhook URL. |
+
+The webhook URL must be `http` or `https` on this computer (`localhost` or a loopback address such as `127.0.0.1` or `::1`), without a user name or password. To post to another host, name it in `SIGNAL_MCP_WEBHOOK_HOSTS` (comma-separated, exact host names or addresses) in the environment of the process that posts (usually the watch service; for `set_webhook` also the MCP server). A URL given in `SIGNAL_MCP_WEBHOOK`, or on the command line with `signal-mcp receive --webhook URL`, is your own choice and needs no listing. Redirects are never followed. The URL is checked before every POST; a refused one is logged once and gets nothing. `signal-mcp set-webhook` refuses a URL that would be refused later.
+
+Posts come from `signal-mcp receive` and its `--watch` mode, which read the configured URL when they start. Messages that something else takes into the store first (the receive tools, `get_unread`, `sync_desktop`, `import_desktop`, `signal-mcp doctor`) are not posted.
 
 ### Data & Import
 
@@ -427,6 +444,8 @@ signal-mcp send-group <group_id> "**Kickoff** is at *11:00*" --format   # bold +
 signal-mcp note "Remember to buy milk"     # save a note to yourself
 signal-mcp receive                         # poll once
 signal-mcp receive --watch                 # keep watching (saves to store)
+signal-mcp receive --watch --quiet         # ... without printing message text
+signal-mcp receive --watch --webhook http://localhost:8080/signal   # ... and POST each new message
 
 # Edit
 signal-mcp edit +1234567890 <timestamp> "corrected text"

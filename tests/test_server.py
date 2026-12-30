@@ -16,6 +16,7 @@ from signal_mcp.config import DAEMON_URL
 from signal_mcp.models import Contact, Message
 from tests.conftest import call_tool
 from signal_mcp.client import SignalClient
+from tests.admin_approval import admin_approved  # noqa: F401
 
 
 def rpc_ok(result) -> dict:
@@ -254,6 +255,7 @@ async def test_tool_list_identities():
 
 @respx.mock
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("admin_approved")
 async def test_tool_trust_identity():
     respx.post(DAEMON_URL).mock(return_value=httpx.Response(200, json=rpc_ok({})))
     result = await call_tool("trust_identity", {"number": "+19999999999"})
@@ -322,6 +324,7 @@ async def test_tool_list_devices():
 
 @respx.mock
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("admin_approved")
 async def test_tool_add_device():
     respx.post(DAEMON_URL).mock(return_value=httpx.Response(200, json=rpc_ok({})))
     result = await call_tool("add_device", {"uri": "sgnl://linkdevice?uuid=abc&pub_key=xyz"})
@@ -330,6 +333,7 @@ async def test_tool_add_device():
 
 @respx.mock
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("admin_approved")
 async def test_tool_remove_device():
     respx.post(DAEMON_URL).mock(return_value=httpx.Response(200, json=rpc_ok({})))
     result = await call_tool("remove_device", {"device_id": 2})
@@ -1341,6 +1345,7 @@ async def test_tool_update_account():
 
 @respx.mock
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("admin_approved")
 async def test_tool_set_pin():
     respx.post(DAEMON_URL).mock(return_value=httpx.Response(200, json=rpc_ok({})))
     result = await call_tool("set_pin", {"pin": "1234"})
@@ -1356,6 +1361,7 @@ async def test_tool_set_pin_missing():
 
 @respx.mock
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("admin_approved")
 async def test_tool_remove_pin():
     respx.post(DAEMON_URL).mock(return_value=httpx.Response(200, json=rpc_ok({})))
     result = await call_tool("remove_pin", {})
@@ -1378,17 +1384,16 @@ async def test_tool_receive_messages_service_conflict_falls_back(monkeypatch):
     monkeypatch.setattr(_client_mod, "_group_cache_loaded", True)
     monkeypatch.setattr(_client_mod, "_group_cache_at", _time.monotonic())
 
-    # Simulate "already being received" error from daemon
+    # The daemon receives by itself
     async def _fail_receive(*a, **kw):
-        from signal_mcp.client import SignalError
-        raise SignalError("Receive command cannot be used if messages are already being received.")
+        raise _client_mod.DaemonAutoReceiveError("restart it with --receive-mode manual")
 
     monkeypatch.setattr(_srv._client, "receive_messages", _fail_receive)
 
     result = await call_tool("receive_messages", {})
     data = json.loads(result[0].text)
     assert "note" in data
-    assert "service" in data["note"].lower()
+    assert "--receive-mode manual" in data["_warning"]
     assert "messages" in data
 
 
@@ -1416,7 +1421,7 @@ async def test_freshen_store_cooldown_skips_poll(monkeypatch):
 
 @respx.mock
 @pytest.mark.asyncio
-async def test_freshen_store_swallows_receive_exception(monkeypatch):
+async def test_freshen_store_does_not_raise_receive_errors(monkeypatch):
     """_freshen_store must not propagate exceptions from receive_messages."""
     import time as _time
     import signal_mcp.server as _srv
@@ -1512,6 +1517,7 @@ async def test_prune_store_rejects_zero_days():
 
 @respx.mock
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("admin_approved")
 async def test_start_change_number():
     respx.post(DAEMON_URL).mock(return_value=httpx.Response(200, json=rpc_ok({})))
     result = await call_tool("start_change_number", {"number": "+12025551234"})
@@ -1524,6 +1530,7 @@ async def test_start_change_number():
 
 @respx.mock
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("admin_approved")
 async def test_start_change_number_voice():
     respx.post(DAEMON_URL).mock(return_value=httpx.Response(200, json=rpc_ok({})))
     await call_tool("start_change_number", {"number": "+12025551234", "voice": True})
@@ -1533,6 +1540,7 @@ async def test_start_change_number_voice():
 
 @respx.mock
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("admin_approved")
 async def test_finish_change_number():
     respx.post(DAEMON_URL).mock(return_value=httpx.Response(200, json=rpc_ok({})))
     result = await call_tool("finish_change_number", {
@@ -1659,6 +1667,7 @@ async def test_list_tools_full_when_readonly_unset(monkeypatch):
     from mcp.types import RequestParams
     monkeypatch.delenv("SIGNAL_MCP_READONLY", raising=False)
     monkeypatch.setattr("signal_mcp.server._READONLY", False)
+    monkeypatch.setattr("signal_mcp.server._ADMIN_TOOLS_ENABLED", True)
 
     result = await _list_tools(None, RequestParams())
     names = {t.name for t in result.tools}
@@ -1713,6 +1722,7 @@ def isolate_webhook_config(monkeypatch, tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("admin_approved")
 async def test_tool_set_webhook_and_get_webhook():
     result = await call_tool("set_webhook", {"url": "http://localhost:5678/webhook/signal"})
     data = json.loads(result[0].text)
@@ -1725,6 +1735,7 @@ async def test_tool_set_webhook_and_get_webhook():
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("admin_approved")
 async def test_tool_set_webhook_clear():
     await call_tool("set_webhook", {"url": "http://localhost:5678/webhook/signal"})
     result = await call_tool("set_webhook", {"url": None})

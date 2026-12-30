@@ -52,9 +52,13 @@ def isolate_live_service_state(monkeypatch, tmp_path_factory):
     import signal_mcp.mac_dialog as _mac_dialog
 
     state = tmp_path_factory.mktemp("signal-mcp-state")
+    monkeypatch.setattr(_config, "STATE_DIR", state)
     monkeypatch.setattr(_config, "DAEMON_PID_FILE", state / "daemon.pid")
+    monkeypatch.setattr(_config, "DAEMON_ERR_FILE", state / "daemon.err")
     monkeypatch.setattr(_config, "WEBHOOK_CONFIG_FILE", state / "webhook.json")
-    monkeypatch.setattr(_client, "RECEIVE_LOCK_FILE", state / "receive.lock")
+    monkeypatch.setattr(_config, "STAGING_DIR", state / "staging")
+    monkeypatch.setattr(_config, "FAILED_ENVELOPES_FILE", state / "failed-envelopes.jsonl")
+    monkeypatch.setattr(_config, "ACCOUNT_LOCK_FILE", state / "account.lock")
     monkeypatch.setattr(_desktop, "DESKTOP_IMPORT_LOCK_FILE", state / "desktop-import.lock")
     # a developer machine runs the background service; CI does not. Test as CI does.
     monkeypatch.setattr(_config, "is_service_installed", lambda: False)
@@ -80,6 +84,29 @@ def isolate_live_service_state(monkeypatch, tmp_path_factory):
 
     monkeypatch.setattr(subprocess, "Popen", _no_real_programs(real_popen))
     monkeypatch.setattr(asyncio, "create_subprocess_exec", _no_real_programs(real_exec))
+
+
+class FakeReceiveProc:
+    """A `signal-cli receive` process: prints *stdout* and exits, or stays running with hang=True."""
+
+    def __init__(self, stdout: bytes = b"", stderr: bytes = b"", returncode: int = 0, hang: bool = False):
+        import asyncio
+        self.stdout, self.stderr = asyncio.StreamReader(), asyncio.StreamReader()
+        self.stdout.feed_data(stdout)
+        self.stderr.feed_data(stderr)
+        self.stderr.feed_eof()
+        if not hang:
+            self.stdout.feed_eof()
+        self.returncode, self._exit, self.pid = None, returncode, 4242
+
+    async def wait(self):
+        if self.returncode is None:
+            self.returncode = self._exit
+        return self.returncode
+
+    def kill(self):
+        self.returncode = -9
+        self.stdout.feed_eof()
 
 
 async def call_tool(name: str, arguments: dict):

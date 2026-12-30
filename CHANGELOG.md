@@ -2,10 +2,50 @@
 
 All notable changes to signal-mcp are documented here.
 
-## [Unreleased]
+## [1.45.0] - 2026-12-30
+
+### Changed, may need action
+
+- **Restart everything after upgrading:** the daemon service first, then the watch service, then your MCP clients. 1.45.0 coordinates its processes with a new lock (`account.lock`) that older ones do not take, so do not run old and new side by side. Then run `signal-mcp doctor`.
+- **Account-control tools are off.** `add_device`, `remove_device`, `start_change_number`, `finish_change_number`, `set_pin`, `remove_pin`, `trust_identity` and `set_webhook` are hidden and rejected unless `SIGNAL_MCP_ADMIN_TOOLS=1`. When on, every call asks for your approval, with or without `SIGNAL_MCP_CONFIRM_SENDS`; a client that cannot ask is refused. `SIGNAL_MCP_NO_ADMIN_TOOLS` still wins.
+- **Webhooks go to this computer only.** A URL in `webhook.json` or given to `set_webhook` / `set-webhook` must be `http(s)` without a user name, on `localhost` or a loopback address, or on a host listed in `SIGNAL_MCP_WEBHOOK_HOSTS` (set it where the watch service runs). A saved remote URL gets nothing until you list its host, and `set_webhook` / `set-webhook` refuse one that is not listed. `SIGNAL_MCP_WEBHOOK` and `receive --webhook` need no listing. Redirects are no longer followed.
+- **On/off variables are strict.** `SIGNAL_MCP_READONLY`, `SIGNAL_MCP_CONFIRM_SENDS`, `SIGNAL_MCP_ADMIN_TOOLS` and `SIGNAL_MCP_NO_ADMIN_TOOLS` accept the usual spellings of on and off; with any other value the server does not start (exit code 2). The watcher warns and takes the safe side for `SIGNAL_MCP_CONFIRM_SENDS` (on) and `SIGNAL_MCP_SEND_SCHEDULED` (off).
+- **Daemons receive only when asked** (`--receive-mode manual`), both `signal-mcp daemon` and automatic starts; `signal-mcp daemon --receive-mode on-start` gives the old behaviour. If a service file of yours runs `signal-cli … daemon` directly, add `--receive-mode manual` after `daemon`: the receive tools and `doctor` report a daemon that receives by itself.
+- **More calls ask under `SIGNAL_MCP_CONFIRM_SENDS`:** `react_to_message`, `send_read_receipt`, `vote_poll`, `terminate_poll`, `set_expiration_timer`, `pin_message`, `unpin_message`, `delete_message`, `delete_group_message`, `admin_delete_message`, `update_contact`, `leave_group`, `terminate_group`, `update_account`, `update_configuration`, `join_group` and `send_message_request_response`. In the macOS dialog, send read receipts for 20 or fewer messages per call.
+- **`signal-mcp run-scheduled` no longer starts a daemon.** If you run it from cron, keep a daemon running (`signal-mcp daemon`); while none is reachable, due jobs stay pending and it exits with status 1. The `run_scheduled_messages` tool still starts one.
+- **A backup appears after the first start.** If older versions stored a message twice (sent through MCP, then imported from Signal Desktop), the pair is merged once, after a copy of the database is written next to it as `messages.db.pre-1.45.bak` (owner-only). It is removed when you clear the store, or when deleting a conversation or pruning removes messages; otherwise delete it yourself once you are satisfied.
+- **Run `signal-mcp uninstall-service` and `signal-mcp install-service` again** (add `--send-scheduled` if you use it) so the watcher runs with `--quiet` and stops writing message text to `watch.log`. This rewrites the service file: add back anything you had put in it.
+- **`receive_direct` no longer stops or starts a daemon.** It asks a running daemon, and its `ignore_*` options are refused while one runs. It is no longer available in read-only mode, where `get_attachment` also returns only files already downloaded and reading does not mark messages read.
+
+### Security
+
+- Approval previews show the targeted message from the local store, the text of chosen poll options, and whether a name is your contact name or one the other person chose. Impossible timers, repeated or out-of-range votes and non-positive target timestamps are refused even without approval.
+- An approved file is sent from a private read-only copy checked against what you approved, and quoted text is read once, before you are asked. A sticker-pack folder is not copied (see README).
+- A retry-style approval expires after 10 minutes.
+- signal-mcp's state folder is `0700`; the webhook setting, pid file and watch logs are owner-only.
+- `SECURITY.md` and the README state what the approval gate and send folders do not cover.
+
+### Added
+
+- `signal-mcp receive --quiet`; `signal-mcp daemon --receive-mode`; `status` reports `daemon_receive_mode`.
+- Incoming edits of messages are applied on every receive path.
+- A received envelope that cannot be processed is kept in `failed-envelopes.jsonl` (owner-only, capped at 5 MB) and the rest of the batch goes on. The next receive tries it again, after retrying a busy store; lines that still cannot be processed stay. Deleting or pruning covers them too.
 
 ### Fixed
+
+- **Lost messages:** a direct `signal-cli receive` that timed out or failed dropped what it had already acknowledged; each line is now stored as it arrives. A daemon's receive is no longer cut off by an HTTP timeout or a cancelled request: it is given up only if the daemon stops answering or after a ceiling derived from the request (about 18 minutes by default). A daemon in signal-cli's default mode took messages that nothing read.
+- **Watcher:** one Signal Desktop import error switched it to `signal-cli receive` for good, stopping the daemon every cycle. It now retries Desktop with a growing delay, drains a running daemon, never stops or starts one, and prints and posts new messages from both sources (newest 200 per cycle; a first full import is not replayed).
+- **Messages that share a millisecond** are no longer dropped, an MCP send is no longer stored again by a Desktop import, and a reaction made on your phone no longer appears as an empty message. A live capture may name an author by number and Signal Desktop by UUID. Once an envelope has shown both together they are known to be one author; until then two copies count as one message only if their texts agree (spacing, Unicode form and mention placeholders aside) or one is empty. When Desktop stored it first, a later live capture from the same author adds its attachments to that row; attachments never go to a row whose author cannot be confirmed.
+- **Desktop sync** follows the order messages reached Signal Desktop, so a late or wrongly dated message no longer makes it miss later ones; messages that have already disappeared are not imported, and deleted messages do not come back through a sync. Messages that arrived late before the upgrade, and that the old mark skipped, can be recovered with a manual full import (`signal-mcp import-desktop`), which also restores messages you deleted earlier. Messages stored by an import that then failed are still printed and posted by the watcher.
+- **Stopping the watcher** (`SIGTERM`, as a service restart sends) now lets the receive under way finish and be stored before it exits (not on Windows).
+- **A webhook you clear or replace** stops being used by a running watcher at once (`--webhook` and `SIGNAL_MCP_WEBHOOK` still take precedence).
+- **Scheduled messages** stay pending while the daemon is unreachable instead of failing for good.
+- **Several processes at once:** store setup, poll vote counts and search-index updates no longer race, and daemon start, stop and receive take one OS lock.
+- **Busy or self-receiving:** the receive tools return the stored unread messages and say why nothing was received; `get_unread` reports a failed poll instead of hiding it.
+- The documented Docker link command runs `signal-cli`.
 - A failed background name pre-load at server start now logs one warning instead of an unretrieved-task traceback.
+- **A leftover `daemon.pid` no longer blocks the daemon or ends another program.** The file outlives a reboot, after which its number is gone or belongs to some other process. `ensure_daemon` and `stop_daemon` caught only `ProcessLookupError`, but on Windows a gone pid raises `OSError` (winerror 87, or 5), which left the file in place and failed every later start; and a pid reused by another program was ended. A recorded pid (and an `lsof` hit on the port) is now ended only if `/proc` (Linux), `ps` or `tasklist` shows a signal-cli daemon, and any `OSError` from the kill counts as already gone. When the machine gives no way to tell (no `/proc` and no usable `ps`), `stop_daemon` ends nothing and keeps the file (#27).
+- **A slow or failed daemon start can be told apart.** `ensure_daemon` waited a fixed 10 seconds, so a cold JVM signal-cli (often about 15 s) was ended by the next call and started again, and a signal-cli that exited at once (no Java, port taken) read the same: "failed to start within 10 seconds". It now waits up to 45 seconds of real time, waits for a daemon another process has just started (re-reading `daemon.pid`, so a newer start is waited for too) instead of ending it, and gives its own signal-cli a full 45 seconds after that. When signal-cli exits while starting, stderr says so at once with its exit code, and the error follows about 5 seconds later, or at the end of the window when another process's daemon is recorded, so a start that loses to another one does not fail. A daemon that does not answer within 45 seconds is reported as such, and the next call ends it and starts another. The first 64 KiB of signal-cli's stderr from that start is kept in `~/.local/share/signal-mcp/daemon.err` (owner-only; it can name numbers and contacts), and the error names that file rather than repeating it. Only the process that started the daemon reads its stderr, so later output is lost once that process exits. After a failed start the same process waits 10 seconds before starting signal-cli again, so a watch loop does not restart it non-stop (#27).
 
 ## [1.44.5] - 2026-12-18
 

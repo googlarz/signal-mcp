@@ -10,6 +10,7 @@ from click.testing import CliRunner
 
 import signal_mcp.store as _store_mod
 from signal_mcp.cli import cli
+from signal_mcp.client import DaemonAutoReceiveError, ReceiveBusyError
 from signal_mcp.models import Contact, Group, GroupMember, Message, SendResult
 
 
@@ -88,11 +89,10 @@ def test_status_stopped(runner):
 def test_doctor_all_pass(runner, tmp_path):
     client = _mock_client()
     client.list_devices = AsyncMock(return_value=[{"id": 1, "name": "Phone"}])
-    client.receive_messages = AsyncMock(return_value=[])
+    client.receive = AsyncMock(return_value=[])
     with patch("signal_mcp.cli.check_signal_cli_version"), \
          patch("signal_mcp.cli.detect_account", return_value="+10000000000"), \
          patch("signal_mcp.cli.SignalClient", return_value=client), \
-         patch("signal_mcp.cli.is_service_installed", return_value=False), \
          patch("signal_mcp.cli.get_account_data_dir", return_value=tmp_path):
         result = runner.invoke(cli, ["doctor"])
     assert result.exit_code == 0
@@ -104,7 +104,6 @@ def test_doctor_signal_cli_missing(runner):
     with patch("signal_mcp.cli.check_signal_cli_version", side_effect=RuntimeError("signal-cli not found")), \
          patch("signal_mcp.cli.detect_account", return_value="+10000000000"), \
          patch("signal_mcp.cli.SignalClient", return_value=_mock_client()), \
-         patch("signal_mcp.cli.is_service_installed", return_value=False), \
          patch("signal_mcp.cli.get_account_data_dir", return_value=None):
         result = runner.invoke(cli, ["doctor"])
     assert result.exit_code == 1
@@ -135,11 +134,10 @@ def test_doctor_daemon_not_running(runner):
 def test_doctor_devices_and_receive_fail(runner, tmp_path):
     client = _mock_client()
     client.list_devices = AsyncMock(side_effect=TimeoutError())
-    client.receive_messages = AsyncMock(side_effect=Exception("boom"))
+    client.receive = AsyncMock(side_effect=Exception("boom"))
     with patch("signal_mcp.cli.check_signal_cli_version"), \
          patch("signal_mcp.cli.detect_account", return_value="+10000000000"), \
          patch("signal_mcp.cli.SignalClient", return_value=client), \
-         patch("signal_mcp.cli.is_service_installed", return_value=False), \
          patch("signal_mcp.cli.get_account_data_dir", return_value=tmp_path):
         result = runner.invoke(cli, ["doctor"])
     assert result.exit_code == 1
@@ -153,37 +151,50 @@ def test_doctor_multiple_devices_note(runner, tmp_path):
     client.list_devices = AsyncMock(return_value=[
         {"id": 1, "name": "Phone"}, {"id": 2, "name": None},
     ])
-    client.receive_messages = AsyncMock(return_value=[])
+    client.receive = AsyncMock(return_value=[])
     with patch("signal_mcp.cli.check_signal_cli_version"), \
          patch("signal_mcp.cli.detect_account", return_value="+10000000000"), \
          patch("signal_mcp.cli.SignalClient", return_value=client), \
-         patch("signal_mcp.cli.is_service_installed", return_value=False), \
          patch("signal_mcp.cli.get_account_data_dir", return_value=tmp_path):
         result = runner.invoke(cli, ["doctor"])
     assert "Multiple devices linked" in result.output
 
 
-def test_doctor_receive_skipped_when_service_installed(runner, tmp_path):
+def _doctor(runner, tmp_path, receive, installed=False):
     client = _mock_client()
     client.list_devices = AsyncMock(return_value=[{"id": 1, "name": "Phone"}])
+    client.receive = receive
     with patch("signal_mcp.cli.check_signal_cli_version"), \
          patch("signal_mcp.cli.detect_account", return_value="+10000000000"), \
          patch("signal_mcp.cli.SignalClient", return_value=client), \
-         patch("signal_mcp.cli.is_service_installed", return_value=True), \
+         patch("signal_mcp.config._PLIST_PATH", tmp_path / ("." if installed else "no-service")), \
          patch("signal_mcp.cli.get_account_data_dir", return_value=tmp_path):
-        result = runner.invoke(cli, ["doctor"])
-    assert "skipped" in result.output
-    client.receive_messages.assert_not_called()
+        return runner.invoke(cli, ["doctor"])
+
+
+@pytest.mark.parametrize("installed", [False, True])
+def test_doctor_fails_with_the_fix_for_a_daemon_that_receives_by_itself(runner, tmp_path, installed):
+    receive = AsyncMock(side_effect=DaemonAutoReceiveError("add `--receive-mode manual` to its service file"))
+    result = _doctor(runner, tmp_path, receive, installed)
+    assert result.exit_code == 1
+    assert "[✗] Receive round-trip works" in result.output and "--receive-mode manual" in result.output
+
+
+def test_doctor_says_skipped_when_the_account_is_busy(runner, tmp_path):
+    receive = AsyncMock(side_effect=ReceiveBusyError("another signal-mcp process is receiving"))
+    result = _doctor(runner, tmp_path, receive, installed=True)
+    assert result.exit_code == 0
+    assert "skipped" in result.output and "another signal-mcp process" in result.output
+    assert receive.await_args.kwargs["wait_for_lock"] > 0
 
 
 def test_doctor_no_account_data_dir(runner):
     client = _mock_client()
     client.list_devices = AsyncMock(return_value=[{"id": 1, "name": "Phone"}])
-    client.receive_messages = AsyncMock(return_value=[])
+    client.receive = AsyncMock(return_value=[])
     with patch("signal_mcp.cli.check_signal_cli_version"), \
          patch("signal_mcp.cli.detect_account", return_value="+10000000000"), \
          patch("signal_mcp.cli.SignalClient", return_value=client), \
-         patch("signal_mcp.cli.is_service_installed", return_value=False), \
          patch("signal_mcp.cli.get_account_data_dir", return_value=None):
         result = runner.invoke(cli, ["doctor"])
     assert "could not locate account data dir" in result.output
@@ -194,11 +205,10 @@ def test_doctor_clean_msg_cache_dir(runner, tmp_path):
     (tmp_path / "msg-cache").mkdir()
     client = _mock_client()
     client.list_devices = AsyncMock(return_value=[{"id": 1, "name": "Phone"}])
-    client.receive_messages = AsyncMock(return_value=[])
+    client.receive = AsyncMock(return_value=[])
     with patch("signal_mcp.cli.check_signal_cli_version"), \
          patch("signal_mcp.cli.detect_account", return_value="+10000000000"), \
          patch("signal_mcp.cli.SignalClient", return_value=client), \
-         patch("signal_mcp.cli.is_service_installed", return_value=False), \
          patch("signal_mcp.cli.get_account_data_dir", return_value=tmp_path):
         result = runner.invoke(cli, ["doctor"])
     assert "msg-cache readable — clean" in result.output
@@ -211,11 +221,10 @@ def test_doctor_stuck_msg_cache(runner, tmp_path):
     (cache_dir / "stuck_entry").write_text("x")
     client = _mock_client()
     client.list_devices = AsyncMock(return_value=[{"id": 1, "name": "Phone"}])
-    client.receive_messages = AsyncMock(return_value=[])
+    client.receive = AsyncMock(return_value=[])
     with patch("signal_mcp.cli.check_signal_cli_version"), \
          patch("signal_mcp.cli.detect_account", return_value="+10000000000"), \
          patch("signal_mcp.cli.SignalClient", return_value=client), \
-         patch("signal_mcp.cli.is_service_installed", return_value=False), \
          patch("signal_mcp.cli.get_account_data_dir", return_value=tmp_path):
         result = runner.invoke(cli, ["doctor"])
     assert "stuck_entry" in result.output

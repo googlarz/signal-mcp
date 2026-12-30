@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from signal_mcp.config import file_lock, file_lock_held
 from signal_mcp.desktop import (
     DesktopImportError,
     _decode_group_id,
@@ -1241,7 +1242,7 @@ def _make_sync_patches(tmp_path, messages=None, *, last_sync=None):
     stack.enter_context(patch("signal_mcp.desktop._decrypt_db_to_temp", return_value=fake_plain))
     stack.enter_context(patch("signal_mcp.desktop._read_messages_from_plain_db", return_value=msgs))
     mock_store = MagicMock()
-    mock_store.get_meta.return_value = last_sync
+    mock_store.get_meta.side_effect = lambda key: last_sync if key == "desktop_last_sync" else None
     mock_store.save_message.return_value = True
     mock_store.save_messages_batch.return_value = (1, 0)
     stack.enter_context(patch("signal_mcp.desktop._store", mock_store))
@@ -1277,7 +1278,7 @@ def test_sync_from_desktop_incremental(tmp_path):
     captured_since = {}
     original_read = None
 
-    def capture_read(db, own_number="", since_ms=0):
+    def capture_read(db, own_number="", since_ms=0, after_received=0):
         captured_since["since_ms"] = since_ms
         return [msg]
 
@@ -1597,10 +1598,10 @@ def test_import_raises_when_lock_already_held(
     _d.SIGNAL_CONFIG = signal_dir / "config.json"
 
     lock_file = tmp_path / "desktop-import.lock"
-    lock_file.write_text(str(os.getpid()))  # a live process holding the lock
 
     try:
         with patch("signal_mcp.desktop.DESKTOP_IMPORT_LOCK_FILE", lock_file), \
+             file_lock(lock_file), \
              pytest.raises(DesktopImportError, match="already in progress"):
             import_from_desktop()
     finally:
@@ -1616,23 +1617,20 @@ def _dead_pid() -> int:
 
 
 @pytest.mark.parametrize("content", [None, "not-a-pid", ""])
-def test_import_lock_from_dead_process_is_taken_over(tmp_path, content):
+@patch("signal_mcp.desktop._run_desktop_import", return_value={"imported": 0})
+def test_a_leftover_import_lock_file_does_not_block(mock_run, content, tmp_path, monkeypatch):
     from signal_mcp import desktop as _d
-    # A kill (launchd restart) skips the `finally`, leaving the lock behind; it must not block
-    # every later import and force the watch service onto its fallback forever.
+    # A kill (launchd restart) leaves the file behind; it must not block every later import and
+    # force the watch service onto its fallback forever.
+    for name, file in (("SIGNAL_DB", tmp_path / "db.sqlite"), ("SIGNAL_CONFIG", tmp_path / "config.json")):
+        file.write_bytes(b"x")
+        monkeypatch.setattr(_d, name, file)
     lock_file = tmp_path / "desktop-import.lock"
     lock_file.write_text(str(_dead_pid()) if content is None else content)
     with patch("signal_mcp.desktop.DESKTOP_IMPORT_LOCK_FILE", lock_file):
-        assert _d._acquire_import_lock() is True
-        assert lock_file.read_text() == str(os.getpid())
-
-
-def test_import_lock_from_live_process_is_respected(tmp_path):
-    from signal_mcp import desktop as _d
-    lock_file = tmp_path / "desktop-import.lock"
-    lock_file.write_text(str(os.getpid()))
-    with patch("signal_mcp.desktop.DESKTOP_IMPORT_LOCK_FILE", lock_file):
-        assert _d._acquire_import_lock() is False
+        assert _d.import_from_desktop() == {"imported": 0}
+    assert lock_file.read_text() == str(os.getpid())
+    assert not file_lock_held(lock_file)
 
 
 @patch("signal_mcp.desktop.detect_account", return_value="+49111")
@@ -1669,7 +1667,7 @@ def test_import_releases_lock_after_success(
     try:
         with patch("signal_mcp.desktop.DESKTOP_IMPORT_LOCK_FILE", lock_file):
             import_from_desktop()
-            assert not lock_file.exists()
+            assert not file_lock_held(lock_file)
     finally:
         _d.SIGNAL_DB, _d.SIGNAL_CONFIG = original_db, original_cfg
 
@@ -1701,6 +1699,6 @@ def test_import_releases_lock_after_failure(
         with patch("signal_mcp.desktop.DESKTOP_IMPORT_LOCK_FILE", lock_file):
             with pytest.raises(DesktopImportError, match="sqlcipher failed"):
                 import_from_desktop()
-            assert not lock_file.exists()
+            assert not file_lock_held(lock_file)
     finally:
         _d.SIGNAL_DB, _d.SIGNAL_CONFIG = original_db, original_cfg

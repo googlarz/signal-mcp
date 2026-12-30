@@ -73,8 +73,9 @@ def test_tools_is_non_empty_list_of_tool_instances():
 
 
 @pytest.mark.asyncio
-async def test_list_tools_handler_returns_tools():
+async def test_list_tools_handler_returns_tools(monkeypatch):
     """list_tools() registered handler returns the TOOLS list."""
+    monkeypatch.setattr("signal_mcp.server._ADMIN_TOOLS_ENABLED", True)
     from signal_mcp.server import _list_tools as list_tools
     from mcp.types import RequestParams
     result = await list_tools(None, RequestParams())

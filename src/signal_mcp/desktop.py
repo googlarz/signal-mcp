@@ -34,6 +34,7 @@ from cryptography.hazmat.primitives import hashes, padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
+from . import config as _config
 from . import store as _store
 from .config import detect_account
 from .models import Attachment, Message
@@ -354,7 +355,38 @@ def _find_sqlcipher() -> str:
     raise DesktopImportError(f"sqlcipher not found. {hint}")
 
 
-def _read_messages_from_plain_db(plain_db: Path, own_number: str = "", since_ms: int = 0) -> list[Message]:
+# Signal Desktop's received_at is not a time but a counter: seeded once with the clock, then one up per
+# message. So it orders arrivals, and the overlap is counted in messages, not in milliseconds.
+_RECEIVED_OVERLAP = 100
+
+
+def _expiry(row) -> tuple[int, int | None]:
+    """(timer in seconds, ms the countdown started or None) of a disappearing message."""
+    values = {"expireTimer": row["expireTimer"], "expirationStartTimestamp": row["expirationStartTimestamp"]}
+    if not values["expireTimer"] and row["msg_json"]:  # older schemas keep both in the json only
+        try:
+            blob = json.loads(row["msg_json"])
+            values = {key: blob.get(key) for key in values}
+        except (ValueError, AttributeError):
+            pass
+    timer, started = values["expireTimer"], values["expirationStartTimestamp"]
+    if not isinstance(timer, int) or timer <= 0:
+        return 0, None
+    return timer, started if isinstance(started, int) and started > 0 else None
+
+
+def _max_received(plain_db: Path) -> int:
+    """The highest arrival counter in the database, 0 if it can't be read."""
+    conn = sqlite3.connect(str(plain_db))
+    try:
+        return int(conn.execute("SELECT MAX(received_at) FROM messages").fetchone()[0] or 0)
+    except (sqlite3.Error, ValueError, TypeError):
+        return 0
+    finally:
+        conn.close()
+
+
+def _read_messages_from_plain_db(plain_db: Path, own_number: str = "", since_ms: int = 0, after_received: int = 0) -> list[Message]:
     """Parse Signal Desktop's messages table into our Message model.
 
     since_ms: if > 0, only return messages with sent_at or received_at > since_ms.
@@ -393,6 +425,9 @@ def _read_messages_from_plain_db(plain_db: Path, own_number: str = "", since_ms:
         # A reply's quote lives in the message's json blob; older or synthetic
         # databases may not have the column at all.
         json_col = "m.json AS msg_json" if "json" in msg_cols else "NULL AS msg_json"
+        expiry_cols = ", ".join(
+            f"m.{c} AS {c}" if c in msg_cols else f"NULL AS {c}"
+            for c in ("expireTimer", "expirationStartTimestamp"))
 
         rows = conn.execute(
             f"""SELECT
@@ -407,6 +442,7 @@ def _read_messages_from_plain_db(plain_db: Path, own_number: str = "", since_ms:
                 m.hasAttachments,
                 {json_col},
                 {read_col},
+                {expiry_cols},
                 c.e164    AS conv_e164,
                 {conv_service_col},
                 c.groupId AS conv_group_id
@@ -415,14 +451,19 @@ def _read_messages_from_plain_db(plain_db: Path, own_number: str = "", since_ms:
             WHERE m.type IN ('incoming', 'outgoing')
               AND (m.body IS NOT NULL OR m.hasAttachments = 1)
               AND COALESCE(m.sent_at, m.received_at, 0) > ?
+              AND COALESCE(m.received_at, m.sent_at, 0) > ?
             ORDER BY m.sent_at ASC""",
-            (since_ms,),
+            (since_ms, after_received),
         ).fetchall()
 
+        now_ms = int(time.time() * 1000)
         for row in rows:
             ts_ms = row["sent_at"] or row["received_at"] or 0
             if not ts_ms:
                 continue
+            timer, started = _expiry(row)
+            if timer and started and started + timer * 1000 <= now_ms:
+                continue  # it has disappeared for everyone else; don't bring it back
 
             is_group = bool(row["conv_group_id"])
             # Both halves of a direct conversation must be keyed by the SAME
@@ -459,6 +500,8 @@ def _read_messages_from_plain_db(plain_db: Path, own_number: str = "", since_ms:
                 group_id=_decode_group_id(row["conv_group_id"]),
                 is_read=is_read,
                 quote_id=_quote_id(row["msg_json"]),
+                expires_in_seconds=timer or None,
+                extras={"expires_at": started + timer * 1000} if timer and started else {},
             ))
     finally:
         conn.close()
@@ -567,13 +610,18 @@ def _handle_termination_signal(signum, frame) -> None:
     os.kill(os.getpid(), signum)
 
 
-def import_from_desktop(progress_cb=None, signal_dir: Path | None = None, since_ms: int = 0) -> dict:
+def import_from_desktop(
+    progress_cb=None, signal_dir: Path | None = None, since_ms: int = 0, after_received: int = 0,
+    inserted: list[Message] | None = None,
+) -> dict:
     """
     Full import pipeline: decrypt DB → parse → store.
     Returns {"imported": N, "skipped": N, "total": N, "platform": str, "source": str}.
 
     signal_dir: override the auto-detected Signal Desktop directory.
     since_ms: if > 0, only import messages newer than this epoch-millisecond timestamp.
+    after_received: if > 0, only import messages that reached Signal Desktop after this counter value.
+    inserted: if given, the messages that were new to the store are appended to it.
     """
     if signal_dir is not None:
         # Explicit override — construct paths from it
@@ -593,48 +641,20 @@ def import_from_desktop(progress_cb=None, signal_dir: Path | None = None, since_
     if not config_path.exists():
         raise DesktopImportError(f"Signal Desktop config not found at {config_path}")
 
-    if not _acquire_import_lock():
+    try:
+        with _config.file_lock(DESKTOP_IMPORT_LOCK_FILE):
+            return _run_desktop_import(db_path, config_path, progress_cb, since_ms, after_received, inserted)
+    except _config.LockBusy:
         raise DesktopImportBusy(
             "A Signal Desktop import is already in progress "
             f"(lock file: {DESKTOP_IMPORT_LOCK_FILE})"
-        )
-
-    try:
-        return _run_desktop_import(db_path, config_path, progress_cb, since_ms)
-    finally:
-        DESKTOP_IMPORT_LOCK_FILE.unlink(missing_ok=True)
+        ) from None
 
 
-def _pid_alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
-
-
-def _acquire_import_lock() -> bool:
-    """Take the import lock; False if a live process holds it.
-
-    A kill (launchd restarting the watch service) skips the `finally` that removes the lock, so
-    a lock whose process is gone, or whose content is not a pid, is taken over instead of
-    blocking every later import.
-    """
-    DESKTOP_IMPORT_LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
-    if DESKTOP_IMPORT_LOCK_FILE.exists():
-        try:
-            holder = int(DESKTOP_IMPORT_LOCK_FILE.read_text().strip())
-        except (ValueError, OSError):
-            holder = 0
-        if holder > 0 and _pid_alive(holder):
-            return False
-    DESKTOP_IMPORT_LOCK_FILE.write_text(str(os.getpid()))
-    return True
-
-
-def _run_desktop_import(db_path: Path, config_path: Path, progress_cb, since_ms: int) -> dict:
+def _run_desktop_import(
+    db_path: Path, config_path: Path, progress_cb, since_ms: int, after_received: int,
+    inserted: list[Message] | None = None,
+) -> dict:
     global _active_plain_db
 
     # 1. Read encrypted key from config
@@ -680,7 +700,8 @@ def _run_desktop_import(db_path: Path, config_path: Path, progress_cb, since_ms:
             own_number = detect_account()
         except Exception as e:
             raise DesktopImportError(f"Could not detect your Signal account: {e}") from e
-        messages = _read_messages_from_plain_db(plain_db, own_number=own_number, since_ms=since_ms)
+        messages = _read_messages_from_plain_db(
+            plain_db, own_number=own_number, since_ms=since_ms, after_received=after_received)
         total = len(messages)
         imported = 0
         skipped = 0
@@ -691,7 +712,7 @@ def _run_desktop_import(db_path: Path, config_path: Path, progress_cb, since_ms:
         _IMPORT_CHUNK = 500
         for start in range(0, total, _IMPORT_CHUNK):
             chunk = messages[start:start + _IMPORT_CHUNK]
-            n_imported, n_skipped = _store.save_messages_batch(chunk)
+            n_imported, n_skipped = _store.save_messages_batch(chunk, own_number, inserted)
             imported += n_imported
             skipped += n_skipped
             for msg in chunk:
@@ -714,6 +735,7 @@ def _run_desktop_import(db_path: Path, config_path: Path, progress_cb, since_ms:
             "skipped": skipped,
             "total": total,
             "max_ts_ms": max_ts_ms,
+            "max_received": _max_received(plain_db),
             "platform": platform.system(),
             "source": str(db_path.parent.parent),
         }
@@ -745,7 +767,9 @@ def db_fingerprint() -> tuple | None:
     return tuple(stats) if stats[0] is not None else None
 
 
-def sync_from_desktop(progress_cb=None, signal_dir: Path | None = None) -> dict:
+def sync_from_desktop(
+    progress_cb=None, signal_dir: Path | None = None, inserted: list[Message] | None = None,
+) -> dict:
     """
     Incremental sync from Signal Desktop: imports only messages newer than the last sync.
 
@@ -754,27 +778,53 @@ def sync_from_desktop(progress_cb=None, signal_dir: Path | None = None) -> dict:
     Deduplication is handled atomically by INSERT OR IGNORE in the store, so messages
     already imported by import_from_desktop are silently skipped.
 
+    inserted: if given, the messages that were new to the store are appended to it. An exception
+    after that carries .incremental, like the result.
+
     Returns the import_from_desktop result dict plus:
       "since":       ISO datetime of the lower-bound filter (None on first run)
       "incremental": True if this was a delta sync, False if it was the first run
     """
+    cursor = _store.get_meta("desktop_last_received")
     last_sync = _store.get_meta("desktop_last_sync")
-    # Subtract a 60-second overlap so messages right at the boundary are never missed;
-    # INSERT OR IGNORE deduplicates anything we've already stored.
-    since_ms = max(0, int(last_sync) - 60_000) if last_sync else 0
+    # set by the store when the user deletes messages: nothing from before then may be imported again
+    floor = _store.get_meta("desktop_delete_floor")
+    deleted_at = _store.get_meta("desktop_deleted_at")
+    now_ms = int(time.time() * 1000)
+    since_ms = after_received = 0
+    if cursor:
+        after_received = max(0, int(cursor) - _RECEIVED_OVERLAP)
+        if floor and int(floor) <= int(cursor):  # above the cursor: from a database since replaced
+            after_received = max(after_received, int(floor))
+    elif last_sync and int(last_sync) <= now_ms:
+        # Before 1.45 the mark was a sender's clock: carry on from it once. A mark in the future
+        # has been hiding messages, so that one gets a full rescan instead.
+        since_ms = max(0, int(last_sync) - 60_000)
+        if deleted_at:
+            since_ms = max(since_ms, min(int(deleted_at), int(last_sync)))
+    elif deleted_at:  # no usable mark: the rescan starts at the deletion
+        since_ms = int(deleted_at)
 
-    result = import_from_desktop(progress_cb=progress_cb, signal_dir=signal_dir, since_ms=since_ms)
+    try:
+        result = import_from_desktop(
+            progress_cb=progress_cb, signal_dir=signal_dir, since_ms=since_ms, after_received=after_received,
+            inserted=inserted)
 
-    # Advance the watermark to the latest message timestamp seen (not wall-clock now).
-    # Using wall-clock time caused messages to be lost whenever the Mac clock jumped
-    # forward (sleep/wake, NTP, DST) — the watermark would leap past sent_at values.
-    max_ts_ms = result.get("max_ts_ms", 0)
-    if max_ts_ms > 0:
-        new_mark = str(max_ts_ms)
-        _store.set_meta("desktop_last_sync", new_mark)
-    # If no messages were seen at all, leave the watermark unchanged so the next
-    # sync re-scans from the same position rather than skipping forward.
+        # Neither mark may be ahead of the clock. The cursor is Signal Desktop's own arrival counter, so
+        # a late or wrongly dated message cannot move it past messages that have not arrived yet.
+        if result.get("max_ts_ms", 0) > 0:
+            _store.set_meta("desktop_last_sync", str(min(result["max_ts_ms"], now_ms)))
+        if result.get("max_received", 0) > 0:
+            new_cursor = str(min(result["max_received"], now_ms))
+            _store.set_meta("desktop_last_received", new_cursor)
+            if not cursor and (last_sync or deleted_at):
+                # the overlap would otherwise reach back past what this first sync left out
+                _store.set_meta("desktop_delete_floor", new_cursor)
+    except Exception as e:
+        e.incremental = last_sync is not None  # for the caller that was handed `inserted`
+        raise
 
-    result["since"] = datetime.fromtimestamp(since_ms / 1000).isoformat() if since_ms else None
+    shown = since_ms or (max(0, int(last_sync) - 60_000) if cursor and last_sync else 0)
+    result["since"] = datetime.fromtimestamp(shown / 1000).isoformat() if shown else None
     result["incremental"] = last_sync is not None
     return result

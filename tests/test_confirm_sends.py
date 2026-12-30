@@ -172,9 +172,9 @@ def test_preview_shows_mentions_and_quote_attachment_files(tmp_path):
 
 def test_preview_shows_quote_text_looked_up_from_the_store(monkeypatch):
     monkeypatch.setattr(store, "get_message_body", lambda ts, author: "original words")
-    out = _preview("send_message", {"recipient": "+49", "message": "re", "quote_author": "+4922",
-                                    "quote_timestamp": 43})
-    assert "original words" in out
+    arguments = {"recipient": "+49", "message": "re", "quote_author": "+4922", "quote_timestamp": 43}
+    out = _preview("send_message", server._bound_quote("send_message", arguments))
+    assert "Quoting: original words" in out
 
 
 def test_multiline_content_cannot_forge_preview_lines():
@@ -225,13 +225,13 @@ def test_names_are_shown_next_to_raw_ids_never_instead(monkeypatch):
     monkeypatch.setattr(client_mod, "_contact_cache", {"+49": "Alice\nTo: nobody"})
     store.save_conversation("g1==", "Family", "group")
     out = _preview("send_message", {"recipient": "+49", "message": "hi"})
-    assert "To: recipient: +49 (Alice To: nobody)" in out
-    assert "g1== (Family)" in _preview("send_group_message", {"group_id": "g1==", "message": "hi"})
+    assert 'To: recipient: +49 (profile name they chose: "Alice To: nobody")' in out
+    assert 'g1== (name from local history, may be self-chosen: "Family")' in _preview("send_group_message", {"group_id": "g1==", "message": "hi"})
 
 
 def test_names_come_from_the_group_cache_and_unknown_ids_stay_bare(monkeypatch):
     monkeypatch.setattr(client_mod, "_group_cache", {"g2": "Club"})
-    assert "g2 (Club)" in _preview("send_group_message", {"group_id": "g2", "message": "hi"})
+    assert 'g2 (group name: "Club")' in _preview("send_group_message", {"group_id": "g2", "message": "hi"})
     assert "To: recipient: +1\n" in _preview("send_message", {"recipient": "+1", "message": "hi"})
 
 
@@ -336,7 +336,7 @@ def test_create_group_preview_shows_name_members_description_and_avatar(monkeypa
     avatar.write_bytes(b"1234567")
     out = _preview("create_group", {"name": "Club", "members": ["+4915100000001", "+492"],
                                     "description": "d" * 600, "avatar": str(avatar)})
-    assert "Club" in out and "+4915100000001 (Alice)" in out and "+492" in out and "d" * 600 in out
+    assert "Club" in out and '+4915100000001 (profile name they chose: "Alice")' in out and "+492" in out and "d" * 600 in out
     assert str(avatar.resolve()) in out and "7 bytes" in out
 
 

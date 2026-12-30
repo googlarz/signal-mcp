@@ -2,18 +2,27 @@
 
 import asyncio
 import base64
+import contextlib
+import contextvars
+import functools
+import io
 import itertools
+import json
 import logging
 import os
 import re
 import shutil
 import signal
+import sqlite3
 import subprocess
+import sys
+import threading
 import time
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
+import anyio
 import httpx
 
 from .config import (
@@ -21,19 +30,18 @@ from .config import (
     DAEMON_MESSAGES_LOG,
     DAEMON_PORT,
     DAEMON_URL,
-    RECEIVE_LOCK_FILE,
     SIGNAL_CLI_ATTACHMENTS_DIR,
     check_sticker_pack,
     clear_daemon_pid,
     detect_account,
     ensure_attachment_dir,
     is_service_installed,
-    lock_is_live,
     read_daemon_pid,
     save_daemon_pid,
     signal_cli_not_found_message,
     validate_send_path,
 )
+from . import config as _config
 from .formatting import parse_styled_text, parse_styled_text_mapped
 from .models import Attachment, Contact, Group, GroupMember, Message, SendResult
 from . import store as _store
@@ -64,6 +72,18 @@ class PartialDeliveryError(SignalError):
     def __init__(self, message: str, result):
         super().__init__(message)
         self.result = result
+
+
+class DaemonUnreachableError(SignalError):
+    """No connection to the signal-cli daemon could be made."""
+
+
+class DaemonAutoReceiveError(SignalError):
+    """The daemon receives on its own (--receive-mode on-start), so it can't be polled."""
+
+
+class ReceiveBusyError(SignalError):
+    """Another process holds the account lock."""
 
 
 _rpc_id = itertools.count(1)
@@ -365,10 +385,15 @@ def group_update_params(
     return params
 
 
+_TRUST_HOW = (
+    "Check the safety number with the contact, then trust it: `signal-cli -a ACCOUNT trust NUMBER -v "
+    "SAFETY_NUMBER` with the daemon stopped, or the trust_identity tool where the server runs with "
+    "SIGNAL_MCP_ADMIN_TOOLS=1."
+)
 _SIGNAL_ERROR_HINTS: list[tuple[str, str]] = [
-    ("untrusted identity", "The contact's device may have changed. Use trust_identity to resolve."),
-    ("unverified identity", "The contact's device may have changed. Use trust_identity to resolve."),
-    ("identity key mismatch", "Safety number changed. Use trust_identity to verify and continue."),
+    ("untrusted identity", f"The contact's device may have changed. {_TRUST_HOW}"),
+    ("unverified identity", f"The contact's device may have changed. {_TRUST_HOW}"),
+    ("identity key mismatch", f"Safety number changed. {_TRUST_HOW}"),
     ("rate limit", "Signal rate limit reached — wait a minute before sending more messages."),
     ("not a member", "You are not a member of this group. Use list_groups to verify group IDs."),
     ("invalid number", "Phone number not registered on Signal. Verify with get_profile first."),
@@ -488,6 +513,8 @@ class _RateLimiter:
 
 # Module-level contact name cache: number → display_name
 _contact_cache: dict[str, str] = {}
+# The cached names that the owner set (nickname or contact name), not the other party.
+_owner_set_names: dict[str, str] = {}
 _contact_cache_loaded: bool = False
 _contact_cache_at: float = 0.0
 _CACHE_TTL: float = 300.0  # refresh every 5 minutes
@@ -606,6 +633,121 @@ def _resolve_mentions(body: str, mentions: list[dict], name_of) -> str:
     return units.decode("utf-16-le")
 
 
+_WINDOWS: bool = os.name == "nt"
+_DAEMON_START_WINDOW: float = 45.0  # how long one call waits for signal-cli (a cold JVM takes ~15 s)
+_DAEMON_POLL: float = 0.5
+_DAEMON_RETRY_PACE: float = 10.0  # after a failed start, this process waits this long before the next
+_DAEMON_LOST_WINDOW: float = 5.0  # after our signal-cli exits with no other daemon recorded
+_DAEMON_ERR_CAP: int = 64 * 1024  # bytes of signal-cli's stderr kept per start
+_last_failed_start: float | None = None  # _clock() time of this process's last failed start
+_clock = time.monotonic  # one name, so tests can run the start window on a fake clock
+
+
+def daemon_args(account: str, port: int, receive_mode: str = "manual") -> list[str]:
+    """The signal-cli daemon command line, for every place that starts one.
+
+    manual: it receives only when asked (`receive` RPC). With on-start, signal-cli's default, it
+    takes messages off the server by itself and nothing here reads them.
+    """
+    return ["signal-cli", "-u", account, "daemon", "--http", f"localhost:{port}",
+            "--no-receive-stdout", "--receive-mode", receive_mode]
+
+
+def _note(text: str) -> None:
+    """Tell the person on stderr; a closed or absent stderr must not stop the work."""
+    if sys.stderr is None:  # print(file=None) would write to stdout, the MCP channel
+        return
+    try:
+        print(text, file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
+
+
+def _keep_errors(pipe) -> None:
+    """Copy the first _DAEMON_ERR_CAP bytes of signal-cli's stderr to _config.DAEMON_ERR_FILE.
+
+    Reads on after the cap, so a full pipe never blocks the daemon. The output can name
+    numbers and contacts: the file is the owner's only, and no error message repeats it.
+    """
+    out = None
+    try:
+        _config.private_dir(_config.DAEMON_ERR_FILE.parent)
+        out = os.open(_config.DAEMON_ERR_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
+    except OSError:
+        pass
+    try:
+        os.chmod(_config.DAEMON_ERR_FILE, 0o600)
+    except OSError:
+        pass
+    left = _DAEMON_ERR_CAP
+    try:
+        # os.read, not pipe.read: a buffered reader's lock held here would abort interpreter exit.
+        while chunk := os.read(pipe.fileno(), 4096):
+            if out is not None and left > 0:
+                try:
+                    os.write(out, chunk[:left])
+                    left -= len(chunk)
+                except OSError:
+                    left = 0  # a full disk ends the keeping, never the draining
+    except (OSError, ValueError, TypeError):
+        pass  # the pipe closed under us: nothing more to keep
+    finally:
+        if out is not None:
+            os.close(out)
+
+
+_PROC = Path("/proc")  # Linux: a process's exact arguments, with no ps needed
+
+
+def _is_signal_cli_args(args: list[str]) -> bool:
+    # The native binary, a wrapper script run by its interpreter, or the JVM build's main class.
+    named = any(os.path.basename(a) == "signal-cli" for a in args[:2]) or "org.asamk.signal.Main" in args
+    return named and "daemon" in args
+
+
+def _is_signal_cli_daemon(pid: int) -> bool | None:
+    """True if *pid* is a running signal-cli daemon, False if it is not (or is gone), None when
+    this machine gives no way to tell.
+
+    The PID file outlives a reboot, after which the number may be gone or belong
+    to any other program.
+    """
+    if not _WINDOWS and (_PROC / "self").is_dir():
+        try:
+            raw = (_PROC / str(pid) / "cmdline").read_bytes()
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return None
+        return _is_signal_cli_args(raw.decode(errors="replace").split("\0"))
+    cmd = (["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"] if _WINDOWS
+           else ["ps", "-ww", "-p", str(pid), "-o", "args="])
+    try:
+        ran = subprocess.run(cmd, capture_output=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    out, err = (x.decode(errors="replace").strip() for x in (ran.stdout, ran.stderr))
+    if _WINDOWS:
+        # "No tasks are running" is an answer; an error, or nothing at all, is not.
+        if ran.returncode != 0 or not (out or err):
+            return None
+        return out.lower().startswith('"signal-cli.exe"')
+    if not out:  # ps exits with 1 and says nothing when there is no such process
+        return False if ran.returncode == 1 and not err else None
+    return _is_signal_cli_args(out.split())
+
+
+def _end_daemon(pid: int) -> bool:
+    """End *pid* if it is a signal-cli daemon. True if it was one and was told to stop."""
+    if _is_signal_cli_daemon(pid) is not True:
+        return False
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except OSError:  # gone meanwhile; Windows says so with winerror 87 or 5, not ProcessLookupError
+        return False
+    return True
+
+
 _daemon_last_ok_at: float = 0.0   # monotonic timestamp of last confirmed-alive check
 _DAEMON_OK_TTL: float = 5.0       # skip HTTP ping if daemon was healthy within this window
 async def _kill_process_tree(proc) -> None:
@@ -645,17 +787,181 @@ async def _kill_process_tree(proc) -> None:
 
 
 _RECEIVE_GRACE: float = 30.0      # seconds `signal-cli receive` may overrun its own --timeout
+_FAILED_ENVELOPES_CAP = 5 * 1024 * 1024
+_RECEIVE_BATCH = 100              # messages per receive unless the caller says otherwise
+_LINE_LIMIT = 16 * 1024 * 1024    # one envelope per line of `signal-cli -o json receive`
+_RECEIVE_PING = 15.0              # how often a waiting daemon receive checks that the daemon answers
+_RECEIVE_PINGS_LOST = 4           # unanswered checks in a row that mean the daemon hangs
+_RECEIVE_CEILING = 3600.0         # most of a daemon receive's bound that its message count can add
+_RECEIVE_SLACK = 600.0            # on top of it, e.g. for attachment downloads
+_HANDLE_ATTEMPTS = 3              # tries at an envelope while the store is busy (each waits 5 s itself)
+_BUSY_PAUSE = 0.5
+_IGNORE_FLAGS = ("ignore_attachments", "ignore_stories", "ignore_avatars", "ignore_stickers")
+_AUTO_RECEIVE = (
+    "The signal-cli daemon receives messages by itself (--receive-mode on-start), so they can't be "
+    "fetched and are not stored. Restart it with `signal-mcp daemon`, or add `--receive-mode manual` "
+    "to the `signal-cli daemon` command in its service file."
+)
+_NOT_RUNNING = "signal-cli daemon not running. Run: signal-mcp daemon"
+_STILL_PENDING = "The signal-cli daemon is not reachable: not sent, still pending. Run: signal-mcp daemon"
+_LOCK_WAIT: float = 35.0          # how long a daemon start or stop waits for the account lock
+
+
+@contextlib.asynccontextmanager
+async def _account_lock(wait: float, until=None):
+    """config.account_lock without blocking the event loop. Yields True while holding it.
+
+    until: checked between tries; once true there is nothing left to do and this yields False.
+    """
+    deadline = _clock() + wait
+    while True:
+        lock = _config.account_lock(0)
+        try:
+            lock.__enter__()
+            break
+        except _config.LockBusy:
+            if _clock() >= deadline:
+                raise
+            await asyncio.sleep(_DAEMON_POLL)
+            if until is not None and await until():
+                yield False
+                return
+    try:
+        yield True
+    finally:
+        lock.__exit__(None, None, None)
+
+
+def _receive_bound(timeout: int, limit: int) -> float:
+    """Longest a daemon receive may take: every message arriving just inside the quiet time."""
+    return max(timeout, min((limit + 1) * timeout, _RECEIVE_CEILING)) + _RECEIVE_SLACK
+
+
+async def _finish(coro):
+    """Run *coro* to its end even if the caller is cancelled meanwhile, then pass the cancellation on.
+
+    For work on messages signal-cli has already acknowledged: given up half-way, they are lost.
+    """
+    task = asyncio.ensure_future(coro)
+    cancelled = None
+    with anyio.CancelScope(shield=True):  # an anyio scope would otherwise cancel again at every await
+        while not task.done():
+            try:
+                await asyncio.wait([task])
+            except asyncio.CancelledError as e:
+                cancelled = e
+    if cancelled:
+        if not task.cancelled():
+            task.exception()  # seen: the caller gets the cancellation instead
+        raise cancelled
+    return task.result()
+
+
+def _about(envelope: dict, account: str) -> tuple[int | None, set[str], bool]:
+    """(timestamp, author's names) of the message *envelope* is or, for a delete or an edit,
+    changes; the last value says which."""
+    data = envelope.get("envelope", envelope)
+    sent = (data.get("syncMessage") or {}).get("sentMessage")
+    message = sent or data.get("dataMessage") or {}
+    edit = data.get("editMessage") or message.get("editMessage") or {}
+    remote = message.get("remoteDelete") or {}
+    target = edit.get("targetSentTimestamp") or remote.get("targetTimestamp") or remote.get("timestamp")
+    authors = [account] if sent else [data.get(k) for k in ("source", "sourceNumber", "sourceUuid")]
+    if admin := message.get("adminDelete"):
+        target = admin.get("targetSentTimestamp")
+        authors = [admin.get("targetAuthorNumber"), admin.get("targetAuthorUuid")]
+    return (target or message.get("timestamp") or data.get("timestamp"),
+            {name for name in authors if name}, bool(target))
+
+
+def _waits_for(lines: list[bytes], envelope: dict, account: str) -> bool:
+    """Whether *envelope* changes a message that one of the set-aside *lines* is about. It then
+    has to be applied again after that line, so it is set aside behind it."""
+    target, authors, changes = _about(envelope, account)
+    if not changes:
+        return False
+    for line in lines:
+        try:
+            timestamp, names, _ = _about(json.loads(line), account)
+        except (ValueError, AttributeError):  # cut off: the whole number and an author's name
+            number = re.escape(str(target).encode())
+            if re.search(rb"(?<!\d)" + number + rb"(?!\d)", line) and any(a.encode() in line for a in authors):
+                return True
+        else:
+            if timestamp == target and authors & names:
+                return True
+    return False
+
+
+def _keep_failed_envelope(raw: str, why: Exception | None, account: str = "") -> None:
+    """Append an envelope that could not be processed to the owner-only file, up to its cap.
+
+    signal-cli has already taken it off the server, so this is the only copy. Nothing of its
+    content goes into the log. why None: an applied envelope, kept only if it is a delete or an
+    edit of *account*'s store that has to be applied again after a set-aside message.
+    """
+    path = _config.FAILED_ENVELOPES_FILE
+    line = (raw.rstrip("\n") + "\n").encode()
+    what = "could not process an incoming envelope" if why else "could not set a later change aside"
+    cause = type(why).__name__ if why else "-"
+    try:
+        _config.private_dir(path.parent)
+        with _store.failed_envelopes_lock():
+            if why is None and not (path.exists()
+                                    and _waits_for(path.read_bytes().splitlines(), json.loads(raw), account)):
+                return
+            if (path.stat().st_size if path.exists() else 0) + len(line) > _FAILED_ENVELOPES_CAP:
+                logger.error("%s (%s), and %s is full: it is lost", what, cause, path)
+                return
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+            try:
+                os.write(fd, line)
+            finally:
+                os.close(fd)
+        if why:
+            logger.error("%s (%s); it was kept in %s", what, cause, path)
+    except (OSError, _config.LockBusy) as e:
+        logger.error("%s (%s) or keep it (%s)", what, cause, e)
+
+
+# set where a missing daemon is not a reason to start one (see _starts_no_daemon)
+_NO_DAEMON_START = contextvars.ContextVar("signal_mcp_no_daemon_start", default=False)
+
+
+@contextlib.contextmanager
+def _no_daemon_start():
+    token = _NO_DAEMON_START.set(True)
+    try:
+        yield
+    finally:
+        _NO_DAEMON_START.reset(token)
+
+
+def _starts_no_daemon(method):
+    """For work that must not start a daemon as a side effect: calls in it just fail without one."""
+    @functools.wraps(method)
+    async def wrapper(*args, **kwargs):
+        with _no_daemon_start():
+            return await method(*args, **kwargs)
+    return wrapper
+
+
+def _busy_message(what: str) -> str:
+    return (f"could not {what} the signal-cli daemon: another signal-mcp process has been starting, "
+            f"stopping or receiving for {_LOCK_WAIT:g} s. Try again.")
 
 
 class SignalClient:
     def __init__(self, account: str | None = None, daemon_url: str = DAEMON_URL):
         self._account = account
         self._daemon_url = daemon_url
+        self.daemon_receive_mode: str | None = None  # "manual"/"on-start", as the last daemon receive found it
         # Pool size matches the RPC semaphore (4 concurrent RPCs).
         # connect=2.0s is tight since the daemon is localhost; read=None lets
         # per-request timeouts (passed in each _rpc call) govern read duration.
+        # 4 more than the RPC semaphore admits, so a health check never waits for a connection
         self._http = httpx.AsyncClient(
-            limits=httpx.Limits(max_connections=4, max_keepalive_connections=4),
+            limits=httpx.Limits(max_connections=8, max_keepalive_connections=4),
             timeout=httpx.Timeout(connect=2.0, read=None, write=5.0, pool=2.0),
         )
         self._rpc_sem = asyncio.Semaphore(4)   # allow up to 4 concurrent RPCs
@@ -696,7 +1002,7 @@ class SignalClient:
         # A background watcher owns message ingestion and may deliberately use
         # another source (for example Signal Desktop) or an externally managed
         # signal-cli daemon.  Never start a competing daemon in that case.
-        if is_service_installed() or lock_is_live(RECEIVE_LOCK_FILE):
+        if is_service_installed() or _NO_DAEMON_START.get():
             return
         # TTL fast path: skip HTTP ping if daemon was healthy recently
         if not force and time.monotonic() - _daemon_last_ok_at < _DAEMON_OK_TTL:
@@ -709,63 +1015,142 @@ class SignalClient:
             if await self._daemon_alive():
                 return
 
-            stale_pid = read_daemon_pid()
-            if stale_pid:
-                try:
-                    os.kill(stale_pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                clear_daemon_pid()
-                await asyncio.sleep(0.5)
-
             try:
-                proc = subprocess.Popen(
-                    [
-                        "signal-cli", "-u", self.account,
-                        "daemon",
-                        "--http", f"localhost:{DAEMON_PORT}",
-                        "--no-receive-stdout",
-                    ],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                )
-            except FileNotFoundError:
-                raise SignalCliNotFoundError(signal_cli_not_found_message()) from None
-            except OSError as e:
-                raise SignalError(f"could not start signal-cli daemon: {e}") from e
-            save_daemon_pid(proc.pid)
+                async with _account_lock(_LOCK_WAIT, until=self._daemon_alive) as held:
+                    if held:
+                        await self._start_daemon()
+            except _config.LockBusy:
+                raise SignalError(_busy_message("start")) from None
 
-            for _ in range(20):
+    async def _start_daemon(self) -> None:
+        """The body of ensure_daemon; the caller holds both locks."""
+        global _last_failed_start
+        if _last_failed_start is not None:
+            # Keeps a watch loop from restarting a signal-cli that keeps failing non-stop.
+            await asyncio.sleep(max(0.0, _last_failed_start + _DAEMON_RETRY_PACE - _clock()))
+            if await self._daemon_alive():  # another process's daemon came up meanwhile
+                _last_failed_start = None
+                return
+        deadline = _clock() + _DAEMON_START_WINDOW
+
+        # Wait for a daemon another process recorded, re-reading the file after each wait:
+        # a newer start may replace it while we wait.
+        examined = None
+        while (pid := read_daemon_pid()) and pid != examined:
+            examined = pid
+            if await self._recorded_daemon_came_up(pid, deadline):
+                _last_failed_start = None
+                return
+        # Keep the record when we cannot tell what the pid is: it may still be the daemon.
+        if examined and await asyncio.to_thread(_is_signal_cli_daemon, examined) is not None:
+            ended = await asyncio.to_thread(_end_daemon, examined)
+            if read_daemon_pid() == examined:
+                clear_daemon_pid()
+            if ended:
                 await asyncio.sleep(0.5)
-                if await self._daemon_alive():
-                    return
 
-            raise SignalError(
-                "signal-cli daemon failed to start within 10 seconds. "
-                "Try running manually: signal-mcp daemon"
+        _note(f"signal-mcp: starting signal-cli, which can take up to {_DAEMON_START_WINDOW:g} s")
+
+        # A window of its own: waiting for another daemon above may have used up the first one.
+        deadline = _clock() + _DAEMON_START_WINDOW
+        try:
+            proc = subprocess.Popen(
+                daemon_args(self.account, DAEMON_PORT),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.PIPE,
             )
+        except FileNotFoundError:
+            raise SignalCliNotFoundError(signal_cli_not_found_message()) from None
+        except OSError as e:
+            _last_failed_start = _clock()
+            raise SignalError(f"could not start signal-cli daemon: {e}") from e
+        other = read_daemon_pid()  # recorded since we looked, by a process starting at the same time
+        save_daemon_pid(proc.pid)
+        errors = None
+        if isinstance(proc.stderr, io.IOBase):
+            errors = threading.Thread(target=_keep_errors, args=(proc.stderr,), daemon=True)
+            errors.start()
+
+        failed = None
+        while True:
+            await asyncio.sleep(_DAEMON_POLL)
+            if await self._daemon_alive():
+                _last_failed_start = None
+                return
+            if failed is None and proc.poll() is not None:
+                if errors is not None:
+                    errors.join(timeout=1)
+                failed = (f"signal-cli stopped while starting (exit code {proc.returncode}); "
+                          f"its output is in {_config.DAEMON_ERR_FILE}")
+                if read_daemon_pid() == proc.pid:
+                    if other and await asyncio.to_thread(_is_signal_cli_daemon, other) is not False:
+                        save_daemon_pid(other)
+                    else:
+                        clear_daemon_pid()
+                # It may have lost to a daemon another process started at the same time, whose pid
+                # we may never have seen. So say it now, and raise only if none comes up.
+                _note(f"signal-mcp: {failed}. Waiting in case another process is starting it.")
+                give_up = min(deadline, _clock() + _DAEMON_LOST_WINDOW)
+            if _clock() >= deadline:
+                break
+            if failed and _clock() >= give_up:
+                # the full window is only worth it while another signal-cli is actually there
+                for pid in {other, read_daemon_pid()} - {None, proc.pid}:
+                    if await asyncio.to_thread(_is_signal_cli_daemon, pid) is not False:
+                        break
+                else:
+                    break
+
+        if failed:
+            _last_failed_start = _clock()
+            raise SignalError(failed)
+        raise SignalError(
+            f"signal-cli did not answer within {_DAEMON_START_WINDOW:g} seconds; the next call "
+            f"will end it and start another. Its output is in {_config.DAEMON_ERR_FILE}"
+        )
+
+    async def _recorded_daemon_came_up(self, pid: int, deadline: float) -> bool:
+        """Wait, until `deadline`, for a daemon another process has just started. False once it is
+        not (or cannot be told to be) a signal-cli daemon, or is too old to still be starting."""
+        try:
+            age = max(0.0, time.time() - _config.DAEMON_PID_FILE.stat().st_mtime)
+        except OSError:
+            return False
+        until = min(deadline, _clock() + max(0.0, _DAEMON_START_WINDOW - age))
+        while _clock() < until:
+            if await asyncio.to_thread(_is_signal_cli_daemon, pid) is not True:
+                return False
+            await asyncio.sleep(_DAEMON_POLL)
+            if await self._daemon_alive():
+                return True
+        return False
 
     async def stop_daemon(self) -> bool:
         """Stop the running daemon. Returns True if stopped."""
+        try:
+            async with _account_lock(_LOCK_WAIT):
+                return await self._stop_daemon_locked()
+        except _config.LockBusy:
+            raise SignalError(_busy_message("stop")) from None
+
+    async def _stop_daemon_locked(self) -> bool:
         pid = read_daemon_pid()
         if pid:
-            try:
-                os.kill(pid, signal.SIGTERM)
-                clear_daemon_pid()
+            # Keep the record when we cannot tell what the pid is: it may still be the daemon.
+            if await asyncio.to_thread(_is_signal_cli_daemon, pid) is None:
+                return False
+            ended = await asyncio.to_thread(_end_daemon, pid)
+            clear_daemon_pid()
+            if ended:
                 return True
-            except ProcessLookupError:
-                clear_daemon_pid()
         try:
             result = subprocess.run(
                 ["lsof", "-ti", f"tcp:{DAEMON_PORT}", "-sTCP:LISTEN"],
                 capture_output=True, text=True,
             )
             for pid_str in result.stdout.strip().splitlines():
-                try:
-                    os.kill(int(pid_str), signal.SIGTERM)
+                if pid_str.isdigit() and await asyncio.to_thread(_end_daemon, int(pid_str)):
                     return True
-                except (ValueError, ProcessLookupError):
-                    pass
         except FileNotFoundError:
             pass
         return False
@@ -818,7 +1203,11 @@ class SignalClient:
 
     # ── JSON-RPC core ─────────────────────────────────────────────────────────
 
-    async def _rpc(self, method: str, params: dict | None = None, timeout: float = 10.0) -> dict:
+    async def _rpc(
+        self, method: str, params: dict | None = None, timeout: float | None = 10.0, restart: bool = True,
+    ) -> dict:
+        """One JSON-RPC call. restart: start the daemon and try once more if nothing is listening.
+        timeout: None waits for the answer for as long as it takes."""
         payload: dict = {
             "jsonrpc": "2.0",
             "method": method,
@@ -829,27 +1218,27 @@ class SignalClient:
             if any(key in params for key in _UPLOAD_PARAMS):
                 timeout = max(timeout, _UPLOAD_TIMEOUT)
 
-        async with self._rpc_sem:
-            for attempt in range(2):
+        wait = httpx.Timeout(None, connect=2.0, pool=2.0) if timeout is None else timeout
+        for attempt in range(2):
+            async with self._rpc_sem:
                 try:
                     r = await self._http.post(
-                        self._daemon_url, json=payload, timeout=timeout
+                        self._daemon_url, json=payload, timeout=wait
                     )
                     r.raise_for_status()
                     break
                 except httpx.ConnectError:
-                    if attempt == 0:
-                        # Daemon may have crashed — try to restart before the second attempt.
-                        # force=True: we just observed a live connection failure, so the
-                        # TTL fast path (which assumes recent health) must not short-circuit this.
-                        await self.ensure_daemon(force=True)
+                    if not restart or attempt:
+                        raise DaemonUnreachableError(_NOT_RUNNING) from None
                 except httpx.TimeoutException as e:
                     # httpx timeout messages are often empty, so spell out what happened.
-                    msg = f"signal-cli did not answer '{method}' in time (timed out after {timeout:g}s)."
+                    after = f" (timed out after {timeout:g}s)" if timeout else ""
+                    msg = f"signal-cli did not answer '{method}' in time{after}."
                     never_left = isinstance(e, (httpx.ConnectTimeout, httpx.PoolTimeout))
                     if method in _DELIVERY_METHODS and not never_left:
                         msg += _MAY_HAVE_SENT
-                    raise SignalError(msg) from e
+                    error = DaemonUnreachableError if isinstance(e, httpx.ConnectTimeout) else SignalError
+                    raise error(msg) from e
                 except (httpx.ReadError, httpx.WriteError, httpx.CloseError, httpx.RemoteProtocolError,
                         httpx.DecodingError) as e:
                     # the request may already have reached signal-cli, so never retry it here
@@ -860,8 +1249,16 @@ class SignalClient:
                     if e.response.status_code >= 500:
                         msg += _uncertain(method)  # it may have failed only after taking effect
                     raise SignalError(msg) from e
-            else:
-                raise SignalError("signal-cli daemon not running. Run: signal-mcp daemon")
+            # The daemon may have crashed: restart it before the second attempt. Not while holding a
+            # permit: the restart waits for the account lock, whose holder may be waiting for one.
+            # force=True: we just observed a live connection failure, so the TTL fast path (which
+            # assumes recent health) must not short-circuit this.
+            try:
+                await self.ensure_daemon(force=True)
+            except SignalCliNotFoundError:
+                raise
+            except SignalError as e:  # nothing was sent: there was nothing to send it to
+                raise DaemonUnreachableError(str(e)) from e
 
         try:
             body = r.json()
@@ -887,7 +1284,7 @@ class SignalClient:
     async def _store_sent(self, message: Message) -> str | None:
         """Save a message that has gone out. The send worked either way, so a store failure is a warning."""
         try:
-            await asyncio.to_thread(_store.save_message, message)
+            await asyncio.to_thread(_store.save_message, message, self.account)
         except Exception as e:
             logger.warning("sent message could not be saved locally: %s", e)
             return f"The message was sent, but it could not be saved in the local store ({e})."
@@ -1277,43 +1674,283 @@ class SignalClient:
 
     async def receive_messages(self, timeout: int = 5, max_messages: int | None = None) -> list[Message]:
         """Poll for new messages and persist them to local store."""
-        # The daemon's receive RPC only takes timeout/maxMessages (ReceiveParams);
-        # the ignore-* switches are daemon start-up options there.
-        params: dict = {"timeout": timeout}
-        if max_messages:
-            params["maxMessages"] = max_messages
-        result = await self._rpc("receive", params, timeout=timeout + 5.0)
+        return await self.receive(timeout=timeout, max_messages=max_messages)
+
+    async def receive(
+        self, timeout: int = 5, max_messages: int | None = None, wait_for_lock: float = 0.0, **ignore_flags
+    ) -> list[Message]:
+        """Receive through the daemon or directly; returns newly stored messages plus receipts.
+
+        Asks the daemon if one answers, else runs `signal-cli receive`; it never starts or stops
+        a daemon. ignore_* with a daemon answering raises SignalError. wait_for_lock: seconds to wait while another process starts, stops or receives
+        before raising ReceiveBusyError. ignore_flags: signal-cli's ignore-* switches, for the
+        direct receive only (a daemon takes them when it starts).
+        """
+        if unknown := set(ignore_flags) - set(_IGNORE_FLAGS):
+            raise TypeError(f"unknown receive options: {', '.join(sorted(unknown))}")
+        limit = max_messages or _RECEIVE_BATCH
+        ignored = [name for name in _IGNORE_FLAGS if ignore_flags.get(name)]
+        try:
+            async with _account_lock(wait_for_lock):
+                daemon = await self._daemon_alive()
+                if daemon and ignored:  # a daemon takes these when it starts; receiving anyway would ignore them
+                    raise SignalError(
+                        f"{', '.join(ignored)} can't be honoured while a signal-cli daemon is running. "
+                        "Nothing was received: call again without them, or stop the daemon first.")
+                # the thread can't be stopped, so the lock is not let go before it ends
+                replayed = await _finish(asyncio.to_thread(self._replay_failed))
+                try:
+                    if daemon:
+                        messages = await self._receive_from_daemon(timeout, limit)
+                    else:
+                        flags = [f"--{name.replace('_', '-')}" for name in ignored]
+                        messages = await self._receive_with_signal_cli(timeout, limit, flags)
+                except SignalError as e:
+                    e.received = replayed + getattr(e, "received", [])
+                    raise
+                return replayed + messages
+        except _config.LockBusy:
+            raise ReceiveBusyError(
+                "another signal-mcp process is receiving, or starting or stopping the daemon") from None
+
+    async def receive_direct(
+        self,
+        timeout: int = 5,
+        max_messages: int | None = None,
+        ignore_attachments: bool = False,
+        ignore_stories: bool = False,
+        ignore_avatars: bool = False,
+        ignore_stickers: bool = False,
+    ) -> list[Message]:
+        """receive(), with the direct receive's options spelled out."""
+        return await self.receive(
+            timeout=timeout, max_messages=max_messages, ignore_attachments=ignore_attachments,
+            ignore_stories=ignore_stories, ignore_avatars=ignore_avatars, ignore_stickers=ignore_stickers,
+        )
+
+    async def _daemon_receive_rpc(self, timeout: int, limit: int) -> list:
+        """The daemon's `receive`, without a read timeout: it acknowledges what it takes, so an
+        abandoned call loses it. Given up only when the daemon stops answering other requests, or
+        past the longest the call can legitimately last, so a hung one does not keep the account
+        lock for ever."""
+        # ReceiveParams only has timeout (the quiet time that ends the call) and maxMessages.
+        call = asyncio.ensure_future(self._rpc(
+            "receive", {"timeout": timeout, "maxMessages": limit}, timeout=None, restart=False))
+        bound = _receive_bound(timeout, limit)
+        give_up = _clock() + bound
+        lost = 0
+        while not (await asyncio.wait([call], timeout=max(0.0, min(_RECEIVE_PING, give_up - _clock()))))[0]:
+            lost = 0 if await self._daemon_alive() else lost + 1
+            if lost >= _RECEIVE_PINGS_LOST:
+                why = "the signal-cli daemon stopped answering during the receive"
+            elif _clock() >= give_up:
+                why = f"the signal-cli daemon did not finish the receive within {bound:g}s"
+            else:
+                continue
+            call.cancel()
+            await asyncio.wait([call])
+            raise SignalError(f"{why}; restart it (signal-mcp stop, then signal-mcp daemon)")
+        return call.result()
+
+    async def _receive_from_daemon(self, timeout: int, limit: int) -> list[Message]:
+        return await _finish(self._fetch_from_daemon(timeout, limit))
+
+    async def _fetch_from_daemon(self, timeout: int, limit: int) -> list[Message]:
+        try:
+            result = await self._daemon_receive_rpc(timeout, limit)
+        except SignalError as e:
+            if "already being received" in str(e):
+                self.daemon_receive_mode = "on-start"
+                raise DaemonAutoReceiveError(_AUTO_RECEIVE) from e
+            raise
+        self.daemon_receive_mode = "manual"
         messages = []
         for envelope in result if isinstance(result, list) else []:
-            # Intercept incoming edits: update existing message body rather than saving a new ghost
-            data = envelope.get("envelope", envelope)
-            edit_sender = data.get("source", "") or data.get("sourceNumber", "")
-            dm = data.get("dataMessage") or {}
-            edit = dm.get("editMessage")
-            if not edit:
-                sync_sent = (data.get("syncMessage") or {}).get("sentMessage") or {}
-                edit = sync_sent.get("editMessage")
-                if edit:
-                    edit_sender = self.account  # sync edits originated from us
-            if edit:
-                target_ts = edit.get("targetSentTimestamp")
-                new_body = (edit.get("dataMessage") or {}).get("message", "") or ""
-                if target_ts:
-                    await asyncio.to_thread(
-                        _store.update_message_body, target_ts, new_body, edit_sender or None
-                    )
-                continue
-            if await self._apply_delete(envelope):
-                continue
-
-            msg = self._parse_envelope(envelope)
+            msg = await asyncio.to_thread(self._handle_envelope, envelope)
             if msg:
-                if not msg.receipt_type:
-                    await asyncio.to_thread(_store.save_message, msg)
                 messages.append(msg)
         return messages
 
-    async def _apply_delete(self, envelope: dict) -> bool:
+    async def _receive_with_signal_cli(self, timeout: int, limit: int, flags: list[str]) -> list[Message]:
+        """Run `signal-cli receive`, handling each envelope as it is printed.
+
+        signal-cli has acknowledged what it prints, so whatever was read stays stored however the
+        process ends.
+        """
+        args = ["receive", "--timeout", str(timeout), "--max-messages", str(limit), *flags]
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                "signal-cli", "-u", self.account, "-o", "json", *args,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                limit=_LINE_LIMIT,
+            )
+        except FileNotFoundError:
+            raise SignalCliNotFoundError(signal_cli_not_found_message()) from None
+
+        messages: list[Message] = []
+        storing: asyncio.Future | None = None
+
+        async def handle(raw: bytes) -> None:
+            nonlocal storing
+            storing = asyncio.ensure_future(
+                asyncio.to_thread(self._handle_line, raw.decode(errors="replace")))
+            if msg := await asyncio.shield(storing):
+                messages.append(msg)
+
+        async def drain() -> None:
+            """signal-cli has acknowledged what it printed: end it and store what is still unread."""
+            if storing is not None:
+                await asyncio.wait([storing])
+            if proc.returncode is None:  # hung, or we were cancelled
+                await _kill_process_tree(proc)
+            with contextlib.suppress(asyncio.TimeoutError):
+                while True:
+                    try:
+                        line = await asyncio.wait_for(proc.stdout.readline(), 5)
+                    except ValueError:
+                        continue
+                    if not line:
+                        return
+                    await handle(line)
+
+        def saved() -> str:
+            count = sum(not m.receipt_type for m in messages)
+            return f"{count} new message{'' if count == 1 else 's'} read before that {'was' if count == 1 else 'were'} saved"
+
+        errors = asyncio.ensure_future(proc.stderr.read())
+        timed_out = False
+        quiet = timeout + _RECEIVE_GRACE  # --timeout is the silence that ends it, so time each line
+        try:
+            while True:
+                try:
+                    line = await asyncio.wait_for(proc.stdout.readline(), quiet)
+                except ValueError:  # longer than _LINE_LIMIT; the reader has dropped it
+                    logger.error("signal-cli printed a line longer than %s bytes; it was dropped", _LINE_LIMIT)
+                    continue
+                if not line:
+                    break
+                await handle(line)
+            await asyncio.wait_for(proc.wait(), quiet)
+            stderr = await asyncio.wait_for(errors, quiet)
+        except asyncio.TimeoutError:
+            timed_out = True  # e.g. waiting for the config lock a daemon holds, which it does forever
+        finally:
+            try:
+                await _finish(drain())
+            finally:
+                errors.cancel()
+
+        if timed_out:
+            error = SignalError(
+                f"signal-cli receive did not finish within {quiet:g}s "
+                f"(another signal-cli instance probably holds the account lock); {saved()}")
+        elif proc.returncode != 0:
+            error = SignalError(
+                f"signal-cli receive failed: {stderr.decode(errors='replace').strip()}; {saved()}")
+        else:
+            return messages
+        error.received = messages  # stored already: the watcher still prints and posts them
+        raise error
+
+    def _handle_envelope(self, envelope: dict) -> Message | None:
+        """Apply one received envelope to the store; every receive path goes through here.
+
+        Returns the message if it is new (or a receipt), else None. Never raises: an envelope
+        that can't be processed is kept aside and the batch goes on.
+        """
+        for left in reversed(range(_HANDLE_ATTEMPTS)):
+            try:
+                msg = self._apply_envelope(envelope)
+                if _config.FAILED_ENVELOPES_FILE.exists():
+                    _keep_failed_envelope(json.dumps(envelope), None, self.account)
+                return msg
+            except Exception as e:
+                if not (left and _store.is_busy(e)):
+                    _keep_failed_envelope(json.dumps(envelope), e)
+                    return None
+                time.sleep(_BUSY_PAUSE)
+
+    def _apply_envelope(self, envelope: dict) -> Message | None:
+        """_handle_envelope without the safety net: raises if the envelope can't be processed."""
+        data = envelope.get("envelope", envelope)
+        sent = (data.get("syncMessage") or {}).get("sentMessage") or {}
+        # which number and UUID are one account: only an envelope says, and Signal Desktop has UUIDs
+        _store.save_alias(data.get("sourceNumber"), data.get("sourceUuid"))
+        _store.save_alias(sent.get("destinationNumber"), sent.get("destinationUuid"))
+        edit = (data.get("editMessage") or (data.get("dataMessage") or {}).get("editMessage")
+                or sent.get("editMessage"))
+        if edit:
+            return self._apply_edit(data, edit, sent if sent.get("editMessage") else None)
+        if self._apply_delete(envelope):
+            return None
+        msg = self._parse_envelope(envelope, dedup=True)
+        if msg and not msg.receipt_type and not _store.save_message(msg, self.account):
+            return None
+        return msg
+
+    def _replay_failed(self) -> list[Message]:
+        """Try the envelopes set aside earlier again; the caller holds the account lock.
+
+        Lines that can now be processed are removed, broken ones stay, a busy store ends the
+        attempt. The file stays locked throughout, so deleting messages waits for it and nothing
+        the user removed is stored again.
+        """
+        path = _config.FAILED_ENVELOPES_FILE
+        messages, kept = [], []
+        try:
+            if not path.exists():
+                return []
+            with _store.failed_envelopes_lock():
+                lines = path.read_bytes().splitlines() if path.exists() else []
+                for number, line in enumerate(lines):
+                    try:
+                        envelope = json.loads(line)
+                        msg = self._apply_envelope(envelope)
+                    except Exception as e:
+                        if _store.is_busy(e):
+                            kept += lines[number:]
+                            break
+                        kept.append(line)
+                    else:
+                        if msg:
+                            messages.append(msg)
+                        if _waits_for(kept, envelope, self.account):
+                            kept.append(line)
+                if len(kept) < len(lines):
+                    _store.rewrite_failed_envelopes(kept)
+        except (OSError, _config.LockBusy) as e:  # tried again next time; the store drops repeats
+            logger.error("could not replay %s: %s", path, e)
+        return messages
+
+    def _apply_edit(self, data: dict, edit: dict, sync: dict | None) -> Message | None:
+        """Change the stored body of the edited message; store the edit itself if we never had it.
+
+        sync: the sentMessage, for an edit we made on another device.
+        """
+        target = edit.get("targetSentTimestamp")
+        new = edit.get("dataMessage") or {}
+        if not target:
+            return None
+        authors = ([self.account] if sync
+                   else [data.get("source"), data.get("sourceNumber"), data.get("sourceUuid")])
+        if _store.update_message_body(target, new.get("message") or "", authors):
+            return None
+        original = {**new, "timestamp": target}
+        if sync:
+            original |= {k: sync[k] for k in ("destination", "destinationNumber") if k in sync}
+            envelope = {"timestamp": target, "syncMessage": {"sentMessage": original}}
+        else:
+            envelope = {k: data[k] for k in ("source", "sourceNumber") if k in data}
+            envelope |= {"timestamp": target, "dataMessage": original}
+        msg = self._parse_envelope(envelope)
+        if not msg:
+            return None
+        msg.extras["edited"] = True
+        return msg if _store.save_message(msg, self.account) else None
+
+    def _apply_delete(self, envelope: dict) -> bool:
         """Flag the stored target of a remoteDelete/adminDelete. True if envelope was one.
 
         The body is kept: the store is the owner's local archive and a delete-for-everyone
@@ -1327,8 +1964,7 @@ class SignalClient:
             senders = [self.account]
         dm = dm or {}
         if remote := dm.get("remoteDelete"):
-            await asyncio.to_thread(
-                _store.mark_deleted,
+            _store.mark_deleted(
                 # signal-cli 0.14.9 renamed timestamp to targetTimestamp and deprecated the old one
                 remote.get("targetTimestamp") or remote.get("timestamp"),
                 senders,
@@ -1336,8 +1972,7 @@ class SignalClient:
             )
             return True
         if admin := dm.get("adminDelete"):
-            await asyncio.to_thread(
-                _store.mark_deleted,
+            _store.mark_deleted(
                 admin.get("targetSentTimestamp"),
                 [admin.get("targetAuthorNumber"), admin.get("targetAuthorUuid")],
                 {"admin_deleted_by": next((s for s in senders if s), "")},
@@ -1345,85 +1980,20 @@ class SignalClient:
             return True
         return False
 
-    async def receive_direct(
-        self,
-        timeout: int = 5,
-        max_messages: int | None = None,
-        ignore_attachments: bool = False,
-        ignore_stories: bool = False,
-        ignore_avatars: bool = False,
-        ignore_stickers: bool = False,
-    ) -> list[Message]:
-        """Receive messages by calling signal-cli directly (no daemon).
-
-        Stops any running daemon first to release the receive lock, then
-        invokes ``signal-cli receive`` as a subprocess.  A lockfile prevents
-        other processes from restarting the daemon during the receive window.
-        """
-        import json as _json
-
-        args = ["receive", "--timeout", str(timeout)]
-        if max_messages:
-            args += ["--max-messages", str(max_messages)]
-        for flag, on in (
-            ("--ignore-attachments", ignore_attachments),
-            ("--ignore-stories", ignore_stories),
-            ("--ignore-avatars", ignore_avatars),
-            ("--ignore-stickers", ignore_stickers),
-        ):
-            if on:
-                args.append(flag)
-
-        RECEIVE_LOCK_FILE.parent.mkdir(parents=True, exist_ok=True)
-        RECEIVE_LOCK_FILE.write_text(str(os.getpid()))
+    def _handle_line(self, line: str) -> Message | None:
+        """One line of `signal-cli -o json receive`."""
+        if not line.strip():
+            return None
         try:
-            await self.stop_daemon()
-            await asyncio.sleep(0.5)
+            envelope = json.loads(line)
+        except ValueError as e:  # e.g. cut off when signal-cli was killed
+            _keep_failed_envelope(line, e)
+            return None
+        return self._handle_envelope(envelope)
 
-            try:
-                proc = await asyncio.create_subprocess_exec(
-                    "signal-cli", "-u", self.account, "-o", "json", *args,
-                    stdin=asyncio.subprocess.DEVNULL,
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.PIPE,
-                )
-            except FileNotFoundError:
-                raise SignalCliNotFoundError(signal_cli_not_found_message()) from None
-            try:
-                stdout, stderr = await asyncio.wait_for(
-                    proc.communicate(), timeout=timeout + _RECEIVE_GRACE
-                )
-            except asyncio.TimeoutError:
-                # signal-cli waits forever for the account's config lock when a daemon holds it
-                await _kill_process_tree(proc)
-                raise SignalError(
-                    f"signal-cli receive did not finish within {timeout + _RECEIVE_GRACE:g}s "
-                    "(another signal-cli instance probably holds the account lock)"
-                ) from None
-        finally:
-            RECEIVE_LOCK_FILE.unlink(missing_ok=True)
-
-        if proc.returncode != 0:
-            raise SignalError(f"signal-cli receive failed: {stderr.decode().strip()}")
-
-        messages: list[Message] = []
-        for line in stdout.decode().strip().splitlines():
-            if not line.strip():
-                continue
-            try:
-                envelope = _json.loads(line)
-            except _json.JSONDecodeError:
-                continue
-            if await self._apply_delete(envelope):
-                continue
-            msg = self._parse_envelope(envelope)
-            if msg:
-                if not msg.receipt_type:
-                    await asyncio.to_thread(_store.save_message, msg)
-                messages.append(msg)
-        return messages
-
-    def _parse_envelope(self, envelope: dict) -> Message | None:
+    def _parse_envelope(self, envelope: dict, dedup: bool = False) -> Message | None:
+        """The message in *envelope*, its attachments copied. dedup: don't copy what the stored
+        copy of the message already has."""
         data = envelope.get("envelope", envelope)
         sender = data.get("source", "") or data.get("sourceNumber", "")
         ts_ms = data.get("timestamp", 0)
@@ -1448,26 +2018,26 @@ class SignalClient:
         sync = data.get("syncMessage")
         if sync:
             sent = sync.get("sentMessage")
-            if not sent or sent.get("remoteDelete") or sent.get("adminDelete"):
-                return None  # read/delivered sync or a delete — not a message we store
+            if not sent or sent.get("remoteDelete") or sent.get("adminDelete") or sent.get("reaction"):
+                return None  # read/delivered sync, a delete or a reaction — not a message we store
             data_message = sent
             sender = self.account  # it was sent by us
             ts_ms = sent.get("timestamp", ts_ms)
             recipient = sent.get("destination") or sent.get("destinationNumber")
-            attachments = self._parse_attachments(data_message)
             quote = data_message.get("quote") or {}
-            return Message(
+            msg = Message(
                 id=str(ts_ms),
                 sender=sender,
                 recipient=recipient,
                 body=data_message.get("message", "") or "",
                 timestamp=datetime.fromtimestamp(ts_ms / 1000),
-                attachments=attachments,
                 group_id=data_message.get("groupInfo", {}).get("groupId"),
                 quote_id=str(quote["id"]) if quote.get("id") else None,
                 is_read=True,  # sent by us, already "read"
+                expires_in_seconds=data_message.get("expiresInSeconds") or None,
                 extras=_parse_extras(data_message),
             )
+            return self._with_attachments(msg, data_message, dedup)
 
         data_message = data.get("dataMessage")
         if not data_message:
@@ -1479,24 +2049,29 @@ class SignalClient:
                 or data_message.get("adminDelete")):
             return None
 
-        attachments = self._parse_attachments(data_message)
         ts_ms = data_message.get("timestamp", ts_ms)
         quote = data_message.get("quote") or {}
-        return Message(
+        msg = Message(
             id=str(ts_ms),
             sender=sender,
             body=data_message.get("message", "") or "",
             timestamp=datetime.fromtimestamp(ts_ms / 1000),
-            attachments=attachments,
             group_id=data_message.get("groupInfo", {}).get("groupId"),
             quote_id=str(quote["id"]) if quote.get("id") else None,
             expires_in_seconds=data_message.get("expiresInSeconds") or None,
             view_once=bool(data_message.get("viewOnce", False)),
             extras=_parse_extras(data_message),
         )
+        return self._with_attachments(msg, data_message, dedup)
 
-    def _parse_attachments(self, data_message: dict) -> list[Attachment]:
-        """Extract and copy attachments from a dataMessage/sentMessage dict."""
+    def _with_attachments(self, msg: Message, data_message: dict, dedup: bool) -> Message:
+        if data_message.get("attachments"):
+            have = _store.stored_attachment_paths(msg, self.account) if dedup else set()
+            msg.attachments = self._parse_attachments(data_message, have)
+        return msg
+
+    def _parse_attachments(self, data_message: dict, have: set[str] = frozenset()) -> list[Attachment]:
+        """Extract and copy attachments from a dataMessage/sentMessage dict, except the files in *have*."""
         attachments = []
         for att in data_message.get("attachments", []):
             # signal-cli's "filename" is the sender's original file name, not a path;
@@ -1506,11 +2081,14 @@ class SignalClient:
             if att_id:
                 name = Path(att_id).name
                 dest = ensure_attachment_dir() / name
-                try:
-                    shutil.copy2(SIGNAL_CLI_ATTACHMENTS_DIR / name, dest)
+                if str(dest) in have and dest.exists():
                     local_path = str(dest)
-                except OSError:
-                    logger.warning("Failed to copy attachment %r into %s", name, dest)
+                else:
+                    try:
+                        shutil.copy2(SIGNAL_CLI_ATTACHMENTS_DIR / name, dest)
+                        local_path = str(dest)
+                    except OSError:
+                        logger.warning("Failed to copy attachment %r into %s", name, dest)
             attachments.append(Attachment(
                 content_type=att.get("contentType", "application/octet-stream"),
                 filename=att.get("filename") or "",
@@ -1525,6 +2103,7 @@ class SignalClient:
 
     # ── Contact name resolution ───────────────────────────────────────────────
 
+    @_starts_no_daemon
     async def _ensure_contact_cache(self) -> None:
         """Load contacts into module-level cache.
 
@@ -1545,10 +2124,16 @@ class SignalClient:
         try:
             contacts = await self.list_contacts()
             for c in contacts:
-                if c.number:
-                    _contact_cache[c.number] = c.display_name
-                if c.uuid:
-                    _contact_cache[c.uuid] = c.display_name
+                # given/family names may be the other party's profile, so they don't count
+                owner_set = c.display_name in ((c.nick_name or "").strip(), (c.name or "").strip())
+                for key in (c.number, c.uuid):
+                    if not key:
+                        continue
+                    _contact_cache[key] = c.display_name
+                    if owner_set:
+                        _owner_set_names[key] = c.display_name
+                    else:
+                        _owner_set_names.pop(key, None)
             # Signal Desktop (via import_desktop/sync_desktop) often knows more
             # people by name than have been pushed into signal-cli's own contact
             # list. Fill gaps only — signal-cli's own name (or a manual
@@ -1572,6 +2157,7 @@ class SignalClient:
         except SignalError:
             pass  # will retry on next call
 
+    @_starts_no_daemon
     async def _ensure_group_cache(self) -> None:
         """Load group names into module-level cache (TTL same as contact cache)."""
         global _group_cache, _group_cache_loaded, _group_cache_at
@@ -1598,6 +2184,14 @@ class SignalClient:
     def resolve_name(self, number: str) -> str:
         """Return display name for a number, or the number itself if unknown."""
         return _contact_cache.get(number, number)
+
+    def name_source(self, ident: str) -> str | None:
+        """Where the cached name of *ident* comes from: "contact" if the owner set it, "profile"
+        if it may be self-chosen (also any Signal Desktop name), None if there is no name."""
+        name = _contact_cache.get(ident)
+        if not name or name == ident:
+            return None
+        return "contact" if _owner_set_names.get(ident) == name else "profile"
 
     def resolve_group_name(self, group_id: str) -> str:
         """Return group name for a group_id, or the group_id itself if unknown."""
@@ -1812,7 +2406,8 @@ class SignalClient:
     # ── History & Search ──────────────────────────────────────────────────────
 
     async def get_conversation(
-        self, recipient: str, limit: int = 50, offset: int = 0, since: datetime | None = None
+        self, recipient: str, limit: int = 50, offset: int = 0, since: datetime | None = None,
+        mark_read: bool = True,
     ) -> list[Message]:
         messages = await asyncio.to_thread(
             _store.get_conversation, recipient, limit=limit, offset=offset, since=since,
@@ -1820,7 +2415,7 @@ class SignalClient:
         )
         # Auto-mark received messages as read (like every Signal client does)
         unread_ids = [m.id for m in messages if not m.is_read and m.sender != self.account]
-        if unread_ids:
+        if mark_read and unread_ids:
             await asyncio.to_thread(_store.mark_as_read, unread_ids)
             for m in messages:
                 if m.id in unread_ids:
@@ -2012,6 +2607,8 @@ class SignalClient:
                     yield msg
             except asyncio.CancelledError:
                 return
+            except (DaemonAutoReceiveError, SignalCliNotFoundError):
+                raise  # polling again can't help
             except Exception:
                 await asyncio.sleep(poll_interval)
 
@@ -2386,6 +2983,7 @@ class SignalClient:
         ids: send only these among the due pending jobs (an empty list sends nothing).
         Each job is claimed before sending, so concurrent runs never send it twice. A job
         left claimed by a process that died is reported as failed and never resent.
+        No daemon is started here: while none is reachable, due jobs are reported as "pending".
         """
         from datetime import datetime as _dt
         from . import store as _store
@@ -2398,7 +2996,12 @@ class SignalClient:
         else:
             wanted = set(ids)
             due = [job for job in due if job["id"] in wanted]
+        # asked before claiming, so a job is only ever claimed when it can go out
+        reachable = not due or await self._daemon_alive()
         for job in due:
+            if not reachable:
+                results.append({"id": job["id"], "status": "pending", "error": _STILL_PENDING})
+                continue
             try:
                 if not await asyncio.to_thread(_store.claim_scheduled_message, job["id"]):
                     continue  # another process took it, or it was cancelled meanwhile
@@ -2411,11 +3014,19 @@ class SignalClient:
                 if job["group_id"] and job["recipient"]:  # rows from before this was refused
                     raise SignalError("Scheduled with both recipient and group_id; give one, not both. "
                                       "Nothing was sent.")
-                await self.ensure_daemon()
-                if job["group_id"]:
-                    result = await self.send_group_message(job["group_id"], job["message"])
-                else:
-                    result = await self.send_message(job["recipient"], job["message"])
+                with _no_daemon_start():
+                    if job["group_id"]:
+                        result = await self.send_group_message(job["group_id"], job["message"])
+                    else:
+                        result = await self.send_message(job["recipient"], job["message"])
+            except DaemonUnreachableError:  # it never left: the job can safely be tried again
+                reachable = False
+                try:
+                    await asyncio.to_thread(_store.release_scheduled_claim, job["id"])
+                except Exception as release_error:  # stays claimed; the stale-claim sweep reports it
+                    logger.error("scheduled message %s could not be released: %s", job["id"], release_error)
+                results.append({"id": job["id"], "status": "pending", "error": _STILL_PENDING})
+                continue
             except Exception as e:
                 try:
                     await asyncio.to_thread(_store.mark_scheduled_failed, job["id"], str(e))

@@ -1,7 +1,8 @@
 """Tests for local SQLite message store."""
 
+import itertools
 import pytest
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 
 from signal_mcp.models import Message, Attachment
@@ -18,6 +19,10 @@ def temp_db(tmp_path, monkeypatch):
         store._thread_local.conn = None
 
 
+# each message without its own time gets the next millisecond: two that share one are one message
+_tick = itertools.count()
+
+
 def make_msg(id="1", sender="+1", body="hello", group_id=None, recipient=None,
              ts=None):
     return Message(
@@ -25,7 +30,7 @@ def make_msg(id="1", sender="+1", body="hello", group_id=None, recipient=None,
         sender=sender,
         recipient=recipient,
         body=body,
-        timestamp=ts or datetime(2024, 6, 1, 12, 0, 0),
+        timestamp=ts or datetime(2024, 6, 1, 12, 0, 0) + timedelta(milliseconds=next(_tick)),
         group_id=group_id,
     )
 

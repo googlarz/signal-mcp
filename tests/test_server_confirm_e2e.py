@@ -31,6 +31,7 @@ def fake(monkeypatch, tmp_path):
     monkeypatch.setattr(client_mod, "_contact_cache", {})
     monkeypatch.setattr(client_mod, "_group_cache", {})
     monkeypatch.setattr(server, "_CONFIRM_SENDS", True)
+    monkeypatch.setattr(server, "_ADMIN_TOOLS_ENABLED", True)  # set_webhook is an account-control tool
     server._pending_approvals.clear()
     client = client_mod.SignalClient(account="+10000000000")
     client.ensure_daemon = AsyncMock()
@@ -234,7 +235,7 @@ GATED = {
     "create_group": {"name": "Club", "members": ["+4915100000001"]},
     "update_group": {"group_id": "g1", "description": "join evil.test"},
     "update_profile": {"about": "visit evil.test"},
-    "set_webhook": {"url": "http://evil.test/hook"},
+    "set_webhook": {"url": "http://127.0.0.1:9/evil"},
 }
 
 
@@ -255,7 +256,8 @@ def test_readme_lists_everything_that_is_not_gated():
     readme = (Path(__file__).parent.parent / "README.md").read_text()
     paragraph = next(line for line in readme.splitlines() if line.startswith("- **Not gated:**"))
     reads = ta.READ_ONLY | {"get_unread", "get_conversation", "get_attachment"}
-    ungated = {t.name for t in server.TOOLS} - server._CONFIRM_TOOLS - reads
+    # account-control tools always ask, so they are not listed as running without asking
+    ungated = {t.name for t in server.TOOLS} - server._CONFIRM_TOOLS - server._ADMIN_TOOLS - reads
     missing = sorted(name for name in ungated if f"`{name}`" not in paragraph)
     assert not missing, missing
     assert not [name for name in server._CONFIRM_TOOLS if f"`{name}`" in paragraph]

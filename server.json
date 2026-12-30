@@ -8,13 +8,13 @@
     "source": "github"
   },
   "websiteUrl": "https://github.com/googlarz/signal-mcp",
-  "version": "1.44.5",
+  "version": "1.45.0",
   "packages": [
     {
       "registryType": "pypi",
       "registryBaseUrl": "https://pypi.org",
       "identifier": "signal-mcp",
-      "version": "1.44.5",
+      "version": "1.45.0",
       "runtimeHint": "uvx",
       "packageArguments": [
         {
@@ -34,6 +34,26 @@
         {
           "name": "SIGNAL_MCP_SEND_ROOTS",
           "description": "Colon-separated folders that files may be sent from. Default: the signal-mcp attachments folder, ~/Downloads, ~/Desktop, ~/Documents.",
+          "isRequired": false
+        },
+        {
+          "name": "SIGNAL_MCP_CONFIRM_SENDS",
+          "description": "Set to 1 to approve anything that reaches another party before it happens.",
+          "isRequired": false
+        },
+        {
+          "name": "SIGNAL_MCP_ADMIN_TOOLS",
+          "description": "Set to 1 to enable account-control tools (devices, PIN, number, trust, webhook). Off by default; each call asks for approval.",
+          "isRequired": false
+        },
+        {
+          "name": "SIGNAL_MCP_NO_ADMIN_TOOLS",
+          "description": "Set to 1 to keep account-control tools off whatever else is set.",
+          "isRequired": false
+        },
+        {
+          "name": "SIGNAL_MCP_WEBHOOK_HOSTS",
+          "description": "Comma-separated hosts other than this computer that the webhook may post to.",
           "isRequired": false
         }
       ]

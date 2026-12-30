@@ -6,9 +6,10 @@ being classified here, and checks the table against the SIGNAL_MCP_READONLY allo
 
 Meaning of the hints (MCP spec):
   readOnly     the tool does not change anything (local store, files or the Signal account)
-  destructive  it can delete or overwrite data that cannot simply be recreated
+  destructive  it can delete or overwrite data that cannot simply be recreated, or hand control of
+               the account or the messages to someone else
   idempotent   repeating the same call has no additional effect
-  openWorld    it talks to Signal's servers / other people, not only local data
+  openWorld    its effect leaves this computer: Signal's servers, other people, a webhook
 """
 
 from mcp.types import ToolAnnotations
@@ -27,6 +28,9 @@ DESTRUCTIVE = {
     "delete_local_messages", "clear_local_store", "prune_store", "leave_group",
     "terminate_group", "terminate_poll", "remove_contact", "remove_device", "remove_pin",
     "update_group", "update_account", "cancel_scheduled_message",
+    "update_profile", "update_contact", "update_configuration", "set_expiration_timer",
+    # who controls the account, or who gets the messages
+    "add_device", "set_pin", "start_change_number", "finish_change_number", "trust_identity", "set_webhook",
 }
 
 # Repeating the identical call changes nothing further.
@@ -42,13 +46,14 @@ IDEMPOTENT = READ_ONLY | {
     "cancel_scheduled_message", "add_sticker_pack", "join_group",
 }
 
-# Local only: no request to Signal's servers and nobody else is contacted.
+# Local only: no request to Signal's servers, nobody else is contacted and nothing is set up that does
+# so later.
 LOCAL_ONLY = {
     "list_contacts", "find_contact", "list_groups", "list_conversations", "search_messages",
     "export_messages", "store_stats", "get_own_number", "list_identities", "list_accounts",
     "list_attachments", "list_sticker_packs", "list_scheduled_messages", "get_webhook",
     "get_conversation", "get_attachment", "mark_as_unread", "delete_local_messages",
-    "clear_local_store", "prune_store", "set_webhook", "schedule_message",
+    "clear_local_store", "prune_store",
     "cancel_scheduled_message", "import_desktop", "sync_desktop", "trust_identity", "status",
 }
 

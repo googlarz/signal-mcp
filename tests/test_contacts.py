@@ -15,6 +15,7 @@ from signal_mcp.config import DAEMON_URL
 from signal_mcp.models import Contact
 from tests.conftest import call_tool
 from tests.test_server import reset_caches, reset_client, rpc_ok  # noqa: F401 — autouse fixtures
+from tests.admin_approval import admin_approved  # noqa: F401
 
 
 def _sent(call_index: int = -1) -> dict:
@@ -196,6 +197,7 @@ async def test_list_identities_filter_param():
 
 @respx.mock
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("admin_approved")
 async def test_trust_identity_safety_number_param():
     respx.post(DAEMON_URL).mock(return_value=httpx.Response(200, json=rpc_ok({})))
     await call_tool("trust_identity", {"number": "+1", "safety_number": "1234"})

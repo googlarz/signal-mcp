@@ -93,7 +93,7 @@ async def test_post_webhook_batch_caps_concurrency():
     """A large batch must never run more than _WEBHOOK_MAX_CONCURRENCY POSTs at once."""
     state = {"current": 0, "max": 0}
 
-    async def fake_post_webhook(url, msg):
+    async def fake_post_webhook(url, msg, **options):
         state["current"] += 1
         state["max"] = max(state["max"], state["current"])
         await asyncio.sleep(0.01)
