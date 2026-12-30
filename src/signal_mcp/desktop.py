@@ -386,14 +386,10 @@ def _max_received(plain_db: Path) -> int:
         conn.close()
 
 
-def _read_messages_from_plain_db(
-    plain_db: Path, own_number: str = "", since_ms: int = 0, after_received: int = 0, late_after_ms: int = 0,
-) -> list[Message]:
+def _read_messages_from_plain_db(plain_db: Path, own_number: str = "", since_ms: int = 0, after_received: int = 0) -> list[Message]:
     """Parse Signal Desktop's messages table into our Message model.
 
     since_ms: if > 0, only return messages with sent_at or received_at > since_ms.
-    late_after_ms: sent_at of the newest message of an earlier import; what arrived after that one
-    is returned too, however old it says it is.
     """
     conn = sqlite3.connect(str(plain_db))
     conn.row_factory = sqlite3.Row
@@ -433,11 +429,6 @@ def _read_messages_from_plain_db(
             f"m.{c} AS {c}" if c in msg_cols else f"NULL AS {c}"
             for c in ("expireTimer", "expirationStartTimestamp"))
 
-        late_after = None  # arrival counter of the message the old mark came from; None matches nothing
-        if late_after_ms:  # 1 ms either way: the mark was through a float
-            late_after = conn.execute("SELECT MIN(received_at) FROM messages WHERE sent_at BETWEEN ? AND ?",
-                                      (late_after_ms - 1, late_after_ms + 1)).fetchone()[0]
-
         rows = conn.execute(
             f"""SELECT
                 m.id,
@@ -459,10 +450,10 @@ def _read_messages_from_plain_db(
             LEFT JOIN conversations c ON c.id = m.conversationId
             WHERE m.type IN ('incoming', 'outgoing')
               AND (m.body IS NOT NULL OR m.hasAttachments = 1)
-              AND (COALESCE(m.sent_at, m.received_at, 0) > ? OR m.received_at > ?)
+              AND COALESCE(m.sent_at, m.received_at, 0) > ?
               AND COALESCE(m.received_at, m.sent_at, 0) > ?
             ORDER BY m.sent_at ASC""",
-            (since_ms, late_after, after_received),
+            (since_ms, after_received),
         ).fetchall()
 
         now_ms = int(time.time() * 1000)
@@ -621,7 +612,7 @@ def _handle_termination_signal(signum, frame) -> None:
 
 def import_from_desktop(
     progress_cb=None, signal_dir: Path | None = None, since_ms: int = 0, after_received: int = 0,
-    inserted: list[Message] | None = None, late_after_ms: int = 0,
+    inserted: list[Message] | None = None,
 ) -> dict:
     """
     Full import pipeline: decrypt DB → parse → store.
@@ -631,7 +622,6 @@ def import_from_desktop(
     since_ms: if > 0, only import messages newer than this epoch-millisecond timestamp.
     after_received: if > 0, only import messages that reached Signal Desktop after this counter value.
     inserted: if given, the messages that were new to the store are appended to it.
-    late_after_ms: see _read_messages_from_plain_db.
     """
     if signal_dir is not None:
         # Explicit override — construct paths from it
@@ -653,8 +643,7 @@ def import_from_desktop(
 
     try:
         with _config.file_lock(DESKTOP_IMPORT_LOCK_FILE):
-            return _run_desktop_import(
-                db_path, config_path, progress_cb, since_ms, after_received, inserted, late_after_ms)
+            return _run_desktop_import(db_path, config_path, progress_cb, since_ms, after_received, inserted)
     except _config.LockBusy:
         raise DesktopImportBusy(
             "A Signal Desktop import is already in progress "
@@ -664,7 +653,7 @@ def import_from_desktop(
 
 def _run_desktop_import(
     db_path: Path, config_path: Path, progress_cb, since_ms: int, after_received: int,
-    inserted: list[Message] | None = None, late_after_ms: int = 0,
+    inserted: list[Message] | None = None,
 ) -> dict:
     global _active_plain_db
 
@@ -712,8 +701,7 @@ def _run_desktop_import(
         except Exception as e:
             raise DesktopImportError(f"Could not detect your Signal account: {e}") from e
         messages = _read_messages_from_plain_db(
-            plain_db, own_number=own_number, since_ms=since_ms, after_received=after_received,
-            late_after_ms=late_after_ms)
+            plain_db, own_number=own_number, since_ms=since_ms, after_received=after_received)
         total = len(messages)
         imported = 0
         skipped = 0
@@ -803,7 +791,7 @@ def sync_from_desktop(
     floor = _store.get_meta("desktop_delete_floor")
     deleted_at = _store.get_meta("desktop_deleted_at")
     now_ms = int(time.time() * 1000)
-    since_ms = after_received = late_after_ms = 0
+    since_ms = after_received = 0
     if cursor:
         after_received = max(0, int(cursor) - _RECEIVED_OVERLAP)
         if floor and int(floor) <= int(cursor):  # above the cursor: from a database since replaced
@@ -814,15 +802,13 @@ def sync_from_desktop(
         since_ms = max(0, int(last_sync) - 60_000)
         if deleted_at:
             since_ms = max(since_ms, min(int(deleted_at), int(last_sync)))
-        else:  # before the cursor takes over: what arrived late would never be looked at again
-            late_after_ms = int(last_sync)
     elif deleted_at:  # no usable mark: the rescan starts at the deletion
         since_ms = int(deleted_at)
 
     try:
         result = import_from_desktop(
             progress_cb=progress_cb, signal_dir=signal_dir, since_ms=since_ms, after_received=after_received,
-            inserted=inserted, late_after_ms=late_after_ms)
+            inserted=inserted)
 
         # Neither mark may be ahead of the clock. The cursor is Signal Desktop's own arrival counter, so
         # a late or wrongly dated message cannot move it past messages that have not arrived yet.
