@@ -612,6 +612,7 @@ def _handle_termination_signal(signum, frame) -> None:
 
 def import_from_desktop(
     progress_cb=None, signal_dir: Path | None = None, since_ms: int = 0, after_received: int = 0,
+    inserted: list[Message] | None = None,
 ) -> dict:
     """
     Full import pipeline: decrypt DB → parse → store.
@@ -620,6 +621,7 @@ def import_from_desktop(
     signal_dir: override the auto-detected Signal Desktop directory.
     since_ms: if > 0, only import messages newer than this epoch-millisecond timestamp.
     after_received: if > 0, only import messages that reached Signal Desktop after this counter value.
+    inserted: if given, the messages that were new to the store are appended to it.
     """
     if signal_dir is not None:
         # Explicit override — construct paths from it
@@ -641,7 +643,7 @@ def import_from_desktop(
 
     try:
         with _config.file_lock(DESKTOP_IMPORT_LOCK_FILE):
-            return _run_desktop_import(db_path, config_path, progress_cb, since_ms, after_received)
+            return _run_desktop_import(db_path, config_path, progress_cb, since_ms, after_received, inserted)
     except _config.LockBusy:
         raise DesktopImportBusy(
             "A Signal Desktop import is already in progress "
@@ -651,6 +653,7 @@ def import_from_desktop(
 
 def _run_desktop_import(
     db_path: Path, config_path: Path, progress_cb, since_ms: int, after_received: int,
+    inserted: list[Message] | None = None,
 ) -> dict:
     global _active_plain_db
 
@@ -709,7 +712,7 @@ def _run_desktop_import(
         _IMPORT_CHUNK = 500
         for start in range(0, total, _IMPORT_CHUNK):
             chunk = messages[start:start + _IMPORT_CHUNK]
-            n_imported, n_skipped = _store.save_messages_batch(chunk, own_number)
+            n_imported, n_skipped = _store.save_messages_batch(chunk, own_number, inserted)
             imported += n_imported
             skipped += n_skipped
             for msg in chunk:
@@ -764,7 +767,9 @@ def db_fingerprint() -> tuple | None:
     return tuple(stats) if stats[0] is not None else None
 
 
-def sync_from_desktop(progress_cb=None, signal_dir: Path | None = None) -> dict:
+def sync_from_desktop(
+    progress_cb=None, signal_dir: Path | None = None, inserted: list[Message] | None = None,
+) -> dict:
     """
     Incremental sync from Signal Desktop: imports only messages newer than the last sync.
 
@@ -772,6 +777,8 @@ def sync_from_desktop(progress_cb=None, signal_dir: Path | None = None) -> dict:
     import_from_desktop.  Subsequent calls are fast because they skip already-seen messages.
     Deduplication is handled atomically by INSERT OR IGNORE in the store, so messages
     already imported by import_from_desktop are silently skipped.
+
+    inserted: if given, the messages that were new to the store are appended to it.
 
     Returns the import_from_desktop result dict plus:
       "since":       ISO datetime of the lower-bound filter (None on first run)
@@ -798,7 +805,8 @@ def sync_from_desktop(progress_cb=None, signal_dir: Path | None = None) -> dict:
         since_ms = int(deleted_at)
 
     result = import_from_desktop(
-        progress_cb=progress_cb, signal_dir=signal_dir, since_ms=since_ms, after_received=after_received)
+        progress_cb=progress_cb, signal_dir=signal_dir, since_ms=since_ms, after_received=after_received,
+        inserted=inserted)
 
     # Neither mark may be ahead of the clock. The cursor is Signal Desktop's own arrival counter, so
     # a late or wrongly dated message cannot move it past messages that have not arrived yet.

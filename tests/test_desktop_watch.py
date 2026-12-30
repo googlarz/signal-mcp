@@ -65,6 +65,7 @@ def _run_watch(steps):
     client = MagicMock()
     client.__aenter__ = AsyncMock(return_value=client)
     client.__aexit__ = AsyncMock(return_value=False)
+    client._daemon_alive = AsyncMock(return_value=False)
     client.receive_direct = AsyncMock(side_effect=AssertionError("left Desktop mode"))
     remaining = list(steps)
     outcomes = []
@@ -122,10 +123,11 @@ def test_change_arriving_during_an_import_is_picked_up_next_cycle(signal_db, mon
     client = MagicMock()
     client.__aenter__ = AsyncMock(return_value=client)
     client.__aexit__ = AsyncMock(return_value=False)
+    client._daemon_alive = AsyncMock(return_value=False)
     calls = [0]
     sleeps = [0]
 
-    def _sync():
+    def _sync(**kwargs):
         calls[0] += 1
         if calls[0] == 1:
             _wal(signal_db).write_bytes(b"written mid-import")

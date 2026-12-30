@@ -1706,12 +1706,16 @@ class SignalClient:
             errors.cancel()
 
         if timed_out:
-            raise SignalError(
+            error = SignalError(
                 f"signal-cli receive did not finish within {quiet:g}s "
                 f"(another signal-cli instance probably holds the account lock); {saved()}")
-        if proc.returncode != 0:
-            raise SignalError(f"signal-cli receive failed: {stderr.decode(errors='replace').strip()}; {saved()}")
-        return messages
+        elif proc.returncode != 0:
+            error = SignalError(
+                f"signal-cli receive failed: {stderr.decode(errors='replace').strip()}; {saved()}")
+        else:
+            return messages
+        error.received = messages  # stored already: the watcher still prints and posts them
+        raise error
 
     def _handle_envelope(self, envelope: dict) -> Message | None:
         """Apply one received envelope to the store; every receive path goes through here.

@@ -35,6 +35,9 @@ def run(coro):
 
 
 _WATCH_SCHEDULE_INTERVAL = 60.0  # seconds between scheduled-message checks in watch mode
+_DESKTOP_RETRY_FIRST = 2.0       # seconds; doubles after each further Desktop import error
+_DESKTOP_RETRY_MAX = 300.0
+_WATCH_BATCH_MAX = 200           # printed and posted per cycle; a long catch-up is stored, not replayed
 
 
 def _flag_or(name: str, if_unknown: bool) -> bool:
@@ -98,6 +101,87 @@ class _WatchScheduler:
                 self._hold(r["error"])
             else:
                 self._log(f"scheduled message id={r['id']} failed: {r['error']}")
+
+
+class _WatchReceiver:
+    """One `receive --watch` cycle: what is new, from Signal Desktop and from signal-cli.
+
+    A running daemon is always drained. A direct `signal-cli receive` runs only while Signal Desktop
+    is absent or failing. Neither leg stops or starts a daemon.
+    """
+
+    def __init__(self, client: SignalClient, timeout: int, desktop: bool, quiet: bool):
+        self._client = client
+        self._timeout = timeout
+        self._desktop = desktop
+        self._quiet = quiet
+        self._imported_state = None  # Desktop DB fingerprint at the last successful import
+        self._failing = False        # the last Desktop import failed
+        self._delay = 0.0
+        self._retry_at = 0.0
+        self._notices: dict[str, str] = {}
+
+    def _log(self, text: str) -> None:
+        if not self._quiet:
+            click.echo(f"[watch] {text}", err=True)
+
+    def _notice(self, leg: str, text: str) -> None:
+        if self._notices.get(leg) != text:
+            self._notices[leg] = text
+            self._log(text)
+
+    async def cycle(self) -> list:
+        messages = [*await self._from_desktop(), *await self._from_signal_cli()]
+        if (extra := len(messages) - _WATCH_BATCH_MAX) > 0:
+            self._log(f"{extra} older new messages were stored but not printed or posted")
+            messages = sorted(messages, key=lambda m: m.timestamp)[extra:]
+        return messages
+
+    async def _from_desktop(self) -> list:
+        from .desktop import sync_from_desktop, db_fingerprint, DesktopImportBusy, DesktopImportError
+
+        if not self._desktop or time.monotonic() < self._retry_at:
+            return []
+        inserted: list = []
+        try:
+            # taken before the import, so writes arriving during it count next cycle
+            state = db_fingerprint()
+            if state is not None and state == self._imported_state:
+                return []
+            result = await asyncio.to_thread(sync_from_desktop, inserted=inserted)
+        except DesktopImportBusy:
+            return []  # a live import (e.g. sync_desktop) holds the lock; try again next cycle
+        except Exception as e:
+            self._failing, self._imported_state = True, None
+            if isinstance(e, DesktopImportError):
+                self._delay = min(self._delay * 2 or _DESKTOP_RETRY_FIRST, _DESKTOP_RETRY_MAX)
+                self._retry_at = time.monotonic() + self._delay
+            self._notice("desktop", f"desktop sync error: {e}")
+            return []
+        self._imported_state, self._failing, self._delay, self._retry_at = state, False, 0.0, 0.0
+        self._notices.pop("desktop", None)
+        if result["imported"] > 0:
+            self._log(f"synced {result['imported']} new messages")
+        # the first import is the whole history, not news
+        return inserted if inserted and result["incremental"] else []
+
+    async def _from_signal_cli(self) -> list:
+        try:
+            if self._desktop and not self._failing and not await self._client._daemon_alive():
+                return []
+            messages = await self._client.receive_direct(timeout=self._timeout)
+        except ReceiveBusyError:
+            return []
+        except SignalCliNotFoundError as e:
+            if not self._desktop:
+                raise  # retrying can't help; exit with the error instead of logging it every poll
+            self._notice("signal-cli", f"receive error: {e}")
+            return []
+        except Exception as e:
+            self._notice("signal-cli", f"receive error: {e}")
+            return getattr(e, "received", [])
+        self._notices.pop("signal-cli", None)
+        return messages
 
 
 def _echo_sent(label: str, result) -> None:
@@ -190,8 +274,9 @@ def send_group(group_id: str, message: str, formatting: bool, **options):
               help="POST each message as JSON to this URL (overrides SIGNAL_MCP_WEBHOOK env var and saved config)")
 @click.option("--send-scheduled", is_flag=True,
               help="With --watch: also send due scheduled messages (or set SIGNAL_MCP_SEND_SCHEDULED=1)")
+@click.option("--quiet", is_flag=True, help="Don't print messages (they are still stored and posted)")
 def receive(watch: bool, timeout: int, interval: int, as_json: bool, webhook_url: str | None,
-            send_scheduled: bool):
+            send_scheduled: bool, quiet: bool):
     """Receive incoming messages.
 
     Scheduled messages are not sent unless you opt in with --watch --send-scheduled (or
@@ -217,15 +302,17 @@ def receive(watch: bool, timeout: int, interval: int, as_json: bool, webhook_url
     # Resolve webhook URL: flag > env/config
     effective_webhook = webhook_url or get_webhook_url()
 
-    def _emit(messages):
+    async def _emit(messages):
         """Print messages and/or POST to webhook."""
-        for msg in messages:
-            if as_json:
-                click.echo(json.dumps(msg.to_dict(), default=str))
-            else:
-                _print_message(msg)
+        if not quiet:
+            for msg in messages:
+                if as_json:
+                    click.echo(json.dumps(msg.to_dict(), default=str))
+                else:
+                    _print_message(msg)
         if effective_webhook and messages:
-            asyncio.ensure_future(post_webhook_batch(effective_webhook, messages))
+            # only a URL given on the command line may skip the host check
+            await post_webhook_batch(effective_webhook, messages, trusted=bool(webhook_url))
 
     async def _run():
         async with SignalClient() as client:
@@ -238,55 +325,21 @@ def receive(watch: bool, timeout: int, interval: int, as_json: bool, webhook_url
                     if not as_json:
                         click.echo("No new messages.")
                     return
-                for msg in messages:
-                    if as_json:
-                        click.echo(json.dumps(msg.to_dict(), default=str))
-                    else:
-                        _print_message(msg)
-                if effective_webhook and messages:
-                    await post_webhook_batch(effective_webhook, messages)
+                await _emit(messages)
             else:
-                from .desktop import (sync_from_desktop, db_fingerprint, SIGNAL_DB,
-                                      DesktopImportBusy, DesktopImportError)
+                from .desktop import SIGNAL_DB
                 _config.private_logs()  # a service installed before 1.45 left them readable by others
                 use_desktop = SIGNAL_DB.exists()
-                imported_state = None  # Desktop DB fingerprint at the last successful import
                 if not as_json:
-                    if use_desktop:
-                        click.echo("Watching for messages via Signal Desktop DB (Ctrl+C to stop)…", err=True)
-                    else:
-                        click.echo("Watching for messages via signal-cli (Ctrl+C to stop)…", err=True)
+                    source = "Signal Desktop DB" if use_desktop else "signal-cli"
+                    click.echo(f"Watching for messages via {source} (Ctrl+C to stop)…", err=True)
+                receiver = _WatchReceiver(client, timeout, use_desktop, quiet=as_json)
                 scheduler = _WatchScheduler(client, quiet=as_json) if send_scheduled else None
                 while True:
                     try:
-                        if use_desktop:
-                            # taken before the import, so writes arriving during it count next cycle
-                            state = db_fingerprint()
-                            if state is None or state != imported_state:
-                                result = await asyncio.to_thread(sync_from_desktop)
-                                imported_state = state
-                                if result["imported"] > 0 and not as_json:
-                                    click.echo(f"[watch] synced {result['imported']} new messages", err=True)
-                        else:
-                            messages = await client.receive_direct(timeout=timeout)
-                            if messages:
-                                for msg in messages:
-                                    if as_json:
-                                        click.echo(json.dumps(msg.to_dict(), default=str))
-                                    else:
-                                        _print_message(msg)
-                                if effective_webhook:
-                                    await post_webhook_batch(effective_webhook, messages)
-                    except DesktopImportBusy:
-                        pass  # a live import (e.g. sync_desktop) holds the lock; try again next cycle
-                    except DesktopImportError as e:
-                        if not as_json:
-                            click.echo(f"[watch] desktop sync error: {e}", err=True)
-                        use_desktop = False
-                        if not as_json:
-                            click.echo("[watch] falling back to signal-cli receive", err=True)
+                        await _emit(await receiver.cycle())
                     except SignalCliNotFoundError:
-                        raise  # retrying can't help; exit with the error instead of logging it every poll
+                        raise
                     except Exception as e:
                         if not as_json:
                             click.echo(f"[watch] receive error: {e}", err=True)
@@ -675,7 +728,11 @@ def status():
 
 @cli.command()
 def doctor():
-    """Run onboarding smoke checks: signal-cli, account, daemon, receive health."""
+    """Run onboarding smoke checks: signal-cli, account, daemon, receive health.
+
+    The receive check takes at most one new message off Signal. A message is kept in the local store,
+    but a running `receive --watch` will not print or post it.
+    """
     ok = True
 
     def check(label: str, passed: bool, detail: str = ""):
@@ -725,8 +782,11 @@ def doctor():
             # What this takes off the daemon is stored like any other receive. It is the only way to
             # tell a daemon that receives by itself, also while the watch service is installed.
             try:
-                await client.receive(timeout=3, wait_for_lock=10)
-                check("Receive round-trip works", True)
+                # one is enough to test with: the watch service never sees what is taken here
+                taken = await client.receive(timeout=3, max_messages=1, wait_for_lock=10)
+                check("Receive round-trip works", True,
+                      "this check took 1 new message or receipt (a message is in the local store); "
+                      "a running watch service will not print or post it" if taken else "")
             except ReceiveBusyError as e:
                 check("Receive round-trip works", True, f"skipped — {e}")
             except DaemonAutoReceiveError as e:
@@ -756,8 +816,27 @@ def doctor():
                     check("msg-cache readable", True, "clean")
 
     run(_run())
+    args = _service_args() if _config.is_service_installed() else None
+    if args and "--watch" in args and "--quiet" not in args:
+        extra = " --send-scheduled" if "--send-scheduled" in args else ""
+        click.echo("Hint: the watch service writes message bodies to its log (it runs without --quiet). "
+                   f"To change that, run `signal-mcp uninstall-service`, then `signal-mcp install-service{extra}`, "
+                   "and add back anything you had put in the service file yourself.")
     click.echo(f"\n{'OK' if ok else 'FAILED'}")
     sys.exit(0 if ok else 1)
+
+
+def _service_args() -> list[str] | None:
+    """The installed watch service's command line, or None if it can't be read."""
+    try:
+        if PLIST_PATH.exists():
+            return list(plistlib.loads(PLIST_PATH.read_bytes())["ProgramArguments"])
+        for line in SYSTEMD_SERVICE_PATH.read_text().splitlines():
+            if line.startswith("ExecStart="):
+                return shlex.split(line.removeprefix("ExecStart="))
+    except Exception:
+        return None  # not installed here, or edited into something else: nothing to hint at
+    return None
 
 
 # ── daemon ────────────────────────────────────────────────────────────────────
@@ -1080,7 +1159,7 @@ def install_service(send_scheduled: bool):
     import platform
     import shutil
     binary_args = _find_binary_args()
-    watch_args = [*binary_args, "receive", "--watch"]
+    watch_args = [*binary_args, "receive", "--watch", "--quiet"]
     if send_scheduled:
         watch_args.append("--send-scheduled")
     signal_cli = shutil.which("signal-cli")

@@ -90,11 +90,11 @@ def test_watch_busy_desktop_import_skips_cycle_instead_of_falling_back(runner):
     that fallback kills the daemon every cycle."""
     from signal_mcp.desktop import DesktopImportBusy, DesktopImportError
 
-    client = _mock_client()
+    client = _mock_client(_daemon_alive=AsyncMock(return_value=False))
     client.receive_direct = AsyncMock(side_effect=AssertionError("fell back to signal-cli receive"))
     calls = [0]
 
-    def _sync():
+    def _sync(**kwargs):
         calls[0] += 1
         if calls[0] == 1:
             raise DesktopImportBusy("import already in progress")
@@ -112,7 +112,7 @@ def test_watch_busy_desktop_import_skips_cycle_instead_of_falling_back(runner):
         mock_db.exists.return_value = True
         result = runner.invoke(cli, ["receive", "--watch"])
     assert calls[0] == 3  # kept using Desktop after the busy cycle
-    assert "falling back" not in result.output
+    client.receive_direct.assert_not_awaited()
     assert issubclass(DesktopImportBusy, DesktopImportError)
 
 
@@ -520,7 +520,7 @@ def test_install_service_darwin_success(runner, tmp_path, monkeypatch):
         plist = plistlib.load(handle)
     assert plist["ProgramArguments"] == [
         "/opt/homebrew/bin/uv", "run", "--directory", "/tmp/signal mcp",
-        "signal-mcp", "receive", "--watch",
+        "signal-mcp", "receive", "--watch", "--quiet",
     ]
     assert plist["EnvironmentVariables"]["PATH"] == (
         "/opt/signal-cli/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
@@ -944,8 +944,8 @@ def test_install_service_confirmed(runner, tmp_path, monkeypatch):
 
 # ── receive: watch fallback / error survival / webhook ───────────────────────
 
-def test_receive_watch_desktop_error_falls_back_to_signal_cli(runner):
-    """A DesktopImportError in watch mode switches permanently to signal-cli receive."""
+def test_receive_watch_desktop_error_uses_signal_cli_meanwhile(runner):
+    """A DesktopImportError in watch mode: signal-cli stands in while Desktop backs off."""
     from signal_mcp.desktop import DesktopImportError
     msg = _msg(body="via cli fallback")
     client = _mock_client()
@@ -971,9 +971,8 @@ def test_receive_watch_desktop_error_falls_back_to_signal_cli(runner):
     assert result.exit_code == 0
     assert "via Signal Desktop DB" in result.output
     assert "desktop sync error: db locked" in result.output
-    assert "falling back to signal-cli receive" in result.output
     assert "via cli fallback" in result.output
-    sync.assert_called_once()  # desktop not retried after fallback
+    sync.assert_called_once()  # not retried before the delay has passed
 
 
 def test_receive_watch_survives_transient_error(runner):
@@ -1033,7 +1032,7 @@ def test_receive_posts_to_webhook(runner):
          patch("signal_mcp.webhook.post_webhook_batch", post):
         result = runner.invoke(cli, ["receive", "--json", "--webhook", "https://example.test/hook"])
     assert result.exit_code == 0
-    post.assert_awaited_once_with("https://example.test/hook", [msg])
+    post.assert_awaited_once_with("https://example.test/hook", [msg], trusted=True)
     assert json.loads(result.output.strip())["body"] == "hooked"
 
 
@@ -1062,7 +1061,7 @@ def test_receive_watch_posts_to_webhook(runner):
         result = runner.invoke(cli, ["receive", "--watch", "--webhook", "https://example.test/hook"])
     assert result.exit_code == 0
     assert "Webhook: https://example.test/hook" in result.output
-    post.assert_awaited_once_with("https://example.test/hook", [msg])
+    post.assert_awaited_once_with("https://example.test/hook", [msg], trusted=True)
 
 
 def test_run_scheduled_without_a_timestamp_does_not_crash(runner):
