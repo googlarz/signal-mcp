@@ -1654,7 +1654,8 @@ class SignalClient:
                     raise SignalError(
                         f"{', '.join(ignored)} can't be honoured while a signal-cli daemon is running. "
                         "Nothing was received: call again without them, or stop the daemon first.")
-                replayed = await asyncio.to_thread(self._replay_failed)
+                # the thread can't be stopped, so the lock is not let go before it ends
+                replayed = await _finish(asyncio.to_thread(self._replay_failed))
                 try:
                     if daemon:
                         messages = await self._receive_from_daemon(timeout, limit)
@@ -1829,6 +1830,9 @@ class SignalClient:
         """_handle_envelope without the safety net: raises if the envelope can't be processed."""
         data = envelope.get("envelope", envelope)
         sent = (data.get("syncMessage") or {}).get("sentMessage") or {}
+        # which number and UUID are one account: only an envelope says, and Signal Desktop has UUIDs
+        _store.save_alias(data.get("sourceNumber"), data.get("sourceUuid"))
+        _store.save_alias(sent.get("destinationNumber"), sent.get("destinationUuid"))
         edit = (data.get("editMessage") or (data.get("dataMessage") or {}).get("editMessage")
                 or sent.get("editMessage"))
         if edit:
@@ -1844,22 +1848,25 @@ class SignalClient:
         """Try the envelopes set aside earlier again; the caller holds the account lock.
 
         Lines that can now be processed are removed, broken ones stay. A busy store ends the
-        attempt. Deleting messages removes the file, and it must then not come back.
+        attempt. Each line, and the rewrite, is one write transaction that first checks that
+        nothing was deleted since the file was read: what the user removed must not come back.
         """
         path = _config.FAILED_ENVELOPES_FILE
         try:
+            if not path.exists():
+                return []
+            mark = _store.deletion_mark()
             lines = path.read_bytes().splitlines()
-        except FileNotFoundError:
-            return []
-        except OSError as e:
+        except (OSError, sqlite3.Error) as e:
             logger.error("could not read %s: %s", path, e)
             return []
         messages, kept = [], []
         for number, line in enumerate(lines):
-            if not path.exists():
-                return messages
             try:
-                msg = self._apply_envelope(json.loads(line))
+                with _store.write_lock():
+                    if not path.exists() or _store.deletion_mark() != mark:
+                        return messages
+                    msg = self._apply_envelope(json.loads(line))
             except Exception as e:
                 if _store.is_busy(e):
                     kept += lines[number:]
@@ -1868,17 +1875,12 @@ class SignalClient:
             else:
                 if msg:
                     messages.append(msg)
-        if len(kept) < len(lines) and path.exists():
+        if len(kept) < len(lines):
             try:
-                if kept:
-                    part = path.with_name(path.name + ".tmp")
-                    fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-                    with os.fdopen(fd, "wb") as f:
-                        f.write(b"".join(line + b"\n" for line in kept))
-                    os.replace(part, path)
-                else:
-                    path.unlink()
-            except OSError as e:  # the lines stay and are tried again; the store drops repeats
+                with _store.write_lock():
+                    if _store.deletion_mark() == mark and path.exists():
+                        _store.rewrite_failed_envelopes(kept + path.read_bytes().splitlines()[len(lines):])
+            except (OSError, sqlite3.Error) as e:  # the lines are tried again; the store drops repeats
                 logger.error("could not rewrite %s: %s", path, e)
         return messages
 
@@ -1893,7 +1895,8 @@ class SignalClient:
             return None
         authors = ([self.account] if sync
                    else [data.get("source"), data.get("sourceNumber"), data.get("sourceUuid")])
-        if _store.update_message_body(target, new.get("message") or "", authors):
+        edited_at = new.get("timestamp") or data.get("timestamp") or 0
+        if _store.update_message_body(target, new.get("message") or "", authors, edited_at):
             return None
         original = {**new, "timestamp": target}
         if sync:
@@ -1906,6 +1909,8 @@ class SignalClient:
         if not msg:
             return None
         msg.extras["edited"] = True
+        if edited_at:
+            msg.extras["edited_at"] = edited_at
         return msg if _store.save_message(msg, self.account) else None
 
     def _apply_delete(self, envelope: dict) -> bool:

@@ -1,8 +1,10 @@
 """What signal-cli has handed over is acknowledged: it must reach the store whatever happens next."""
 
 import asyncio
+import contextlib
 import json
 import sqlite3
+import threading
 from unittest.mock import AsyncMock, MagicMock
 
 import anyio
@@ -241,6 +243,140 @@ async def test_replayed_messages_reach_the_caller_when_the_receive_then_fails(cl
     with pytest.raises(SignalError, match="boom") as raised:
         await client.receive()
     assert [m.body for m in raised.value.received] == ["old"]
+
+
+# ── replaying while the user deletes ─────────────────────────────────────────
+
+def test_a_delete_during_a_replay_is_not_undone_by_it(client, monkeypatch):
+    client._handle_envelope(envelope(500, "stored before"))
+    set_aside(json.dumps(envelope(1000, "one")), json.dumps(envelope(2000, "two")))
+    real, threads = client._apply_envelope, []
+
+    def apply(data):
+        if not threads:
+            threads.append(threading.Thread(target=store.clear_store))
+            threads[0].start()
+            threads[0].join(0.3)  # it has to wait for this line, or finishes right here
+        return real(data)
+
+    monkeypatch.setattr(client, "_apply_envelope", apply)
+    client._replay_failed()
+    threads[0].join(10)
+    assert stored() == [] and not config.FAILED_ENVELOPES_FILE.exists()
+
+
+def test_after_a_delete_the_replay_stops_and_leaves_a_new_file_alone(client, monkeypatch):
+    client._handle_envelope(envelope(500, "stored before"))
+    set_aside(json.dumps(envelope(1000, "one")), json.dumps(envelope(2000, "two")))
+    real, entered = store.write_lock, []
+
+    @contextlib.contextmanager
+    def write_lock():
+        entered.append(1)
+        if len(entered) == 2:
+            store.clear_store()
+            set_aside("sidelined after the delete")
+        with real():
+            yield
+
+    monkeypatch.setattr(store, "write_lock", write_lock)
+    client._replay_failed()
+    assert stored() == []
+    assert config.FAILED_ENVELOPES_FILE.read_text() == "sidelined after the delete\n"
+
+
+def test_a_line_added_during_the_replay_is_kept(client, monkeypatch):
+    set_aside(json.dumps(envelope(1000, "one")), "broken")
+    real = client._apply_envelope
+
+    def apply(data):
+        with config.FAILED_ENVELOPES_FILE.open("a") as f:
+            f.write("added meanwhile\n")
+        return real(data)
+
+    monkeypatch.setattr(client, "_apply_envelope", apply)
+    client._replay_failed()
+    assert config.FAILED_ENVELOPES_FILE.read_text() == "broken\nadded meanwhile\n"
+
+
+def test_deleting_messages_removes_a_half_written_replacement_too(client):
+    client._handle_envelope(envelope(500, "stored"))
+    part = config.FAILED_ENVELOPES_FILE.with_name(config.FAILED_ENVELOPES_FILE.name + ".x1y2.tmp")
+    part.write_text("secret")
+    store.clear_store()
+    assert not part.exists()
+
+
+async def test_the_lock_is_kept_until_a_cancelled_replay_has_ended(client, monkeypatch):
+    set_aside(json.dumps(envelope(1000, "one")))
+    Daemon(monkeypatch, client).release.set()
+    started, release = threading.Event(), threading.Event()
+    real = client._apply_envelope
+
+    def apply(data):
+        started.set()
+        release.wait(5)
+        return real(data)
+
+    monkeypatch.setattr(client, "_apply_envelope", apply)
+    task = asyncio.create_task(client.receive())
+    while not started.is_set():
+        await asyncio.sleep(0.01)
+    task.cancel()
+    await asyncio.sleep(0.05)
+    assert not task.done() and config.account_lock_held()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert stored() == ["one"] and not config.account_lock_held()
+
+
+# ── what was set aside does not override what came after it ──────────────────
+
+def remote_delete(target):
+    return {"envelope": {"source": ALICE, "timestamp": target + 500,
+                         "dataMessage": {"remoteDelete": {"targetTimestamp": target}}}}
+
+
+def edit(target, at, text):
+    return {"envelope": {"source": ALICE, "timestamp": at, "editMessage": {
+        "targetSentTimestamp": target, "dataMessage": {"timestamp": at, "message": text}}}}
+
+
+def sideline(monkeypatch, client, data):
+    with monkeypatch.context() as patch:
+        patch.setattr(client, "_apply_envelope", MagicMock(side_effect=OSError("disk")))
+        client._handle_envelope(data)
+
+
+def only_message():
+    (message,) = store.get_conversation(ALICE)
+    return message
+
+
+def test_a_message_deleted_while_set_aside_comes_back_marked_deleted(client, monkeypatch):
+    sideline(monkeypatch, client, envelope(1000, "one"))
+    client._handle_envelope(remote_delete(1000))
+    client._replay_failed()
+    assert only_message().extras.get("remote_deleted") is True
+
+
+def test_an_older_edit_set_aside_does_not_undo_a_newer_one(client, monkeypatch):
+    client._handle_envelope(envelope(1000, "v0"))
+    sideline(monkeypatch, client, edit(1000, 2000, "v1"))
+    client._handle_envelope(edit(1000, 3000, "v2"))
+    client._replay_failed()
+    assert only_message().body == "v2"
+    assert not config.FAILED_ENVELOPES_FILE.exists()
+
+
+@pytest.mark.parametrize("set_aside_too", [[], [edit(1000, 2000, "v1")]], ids=["original", "and-an-older-edit"])
+def test_an_original_set_aside_does_not_undo_a_later_edit(client, monkeypatch, set_aside_too):
+    for data in [envelope(1000, "v0"), *set_aside_too]:
+        sideline(monkeypatch, client, data)
+    client._handle_envelope(edit(1000, 3000, "v2"))
+    client._replay_failed()
+    assert only_message().body == "v2"
 
 
 # ── the RPC permit is free while the daemon is recovered ─────────────────────

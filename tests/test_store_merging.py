@@ -1,5 +1,6 @@
 """One row per message: what a second copy adds is kept, what is a different message stays apart."""
 
+import json
 import shutil
 from datetime import datetime
 
@@ -52,9 +53,10 @@ def files(tmp_path, monkeypatch):
     return kept, copies
 
 
-def with_files(*ids):
-    return {"envelope": {"source": ALICE, "timestamp": TS, "dataMessage": {
-        "timestamp": TS, "message": "look", "groupInfo": {"groupId": GROUP},
+def with_files(*ids, text="look", number=ALICE, uuid=UUID):
+    who = {"source": number or uuid, "sourceNumber": number, "sourceUuid": uuid}
+    return {"envelope": {**{k: v for k, v in who.items() if v}, "timestamp": TS, "dataMessage": {
+        "timestamp": TS, "message": text, "groupInfo": {"groupId": GROUP},
         "attachments": [{"id": i, "contentType": "image/jpeg", "size": 3} for i in ids]}}}
 
 
@@ -85,6 +87,53 @@ def test_a_file_that_could_not_be_copied_is_filled_in_by_the_next_copy(files):
     client._handle_envelope(with_files("a1.jpg"))
     (attachment,) = rows()[0].attachments
     assert attachment.local_path == str(kept / "a1.jpg")
+
+
+# ── a file goes only to a row that is certainly its sender's ────────────────
+
+OTHER_UUID = "9d5a1f2e-1111-4222-8333-944455556666"
+
+
+@pytest.mark.parametrize("text", ["", "look"])
+@pytest.mark.parametrize("desktop_first", [True, False], ids=["desktop-first", "live-first"])
+def test_the_live_and_desktop_copies_of_a_photo_stay_one_row(files, desktop_first, text):
+    client = SignalClient(account=OWN)
+    steps = [lambda: store.save_message(message(text, sender=UUID), OWN),  # Desktop knows no files
+             lambda: client._handle_envelope(with_files("a1.jpg", text=text))]
+    for step in steps if desktop_first else steps[::-1]:
+        step()
+    (row,) = rows()
+    assert len(row.attachments) == 1
+
+
+def test_someone_elses_photo_of_the_same_millisecond_gets_its_own_row(files):
+    store.save_message(message("", sender=OTHER_UUID), OWN)
+    assert SignalClient(account=OWN)._handle_envelope(with_files("a1.jpg", text=""))
+    by_sender = {m.sender: m.attachments for m in rows()}
+    assert by_sender[OTHER_UUID] == [] and len(by_sender[ALICE]) == 1
+
+
+@pytest.mark.parametrize("text", ["", "look"])
+def test_an_author_that_cannot_be_checked_gets_no_file_added_to_their_row(files, text):
+    store.save_message(message(text, sender=UUID), OWN)
+    SignalClient(account=OWN)._handle_envelope(with_files("a1.jpg", text=text, uuid=None))
+    assert next(m for m in rows() if m.sender == UUID).attachments == []
+    assert len(rows()) == (1 if text else 2)  # the same text is one message; an empty one proves nothing
+
+
+def test_a_repeat_of_the_photo_that_got_its_own_row_adds_no_third_one(files):
+    client = SignalClient(account=OWN)
+    store.save_message(message("", sender=UUID), OWN)
+    client._handle_envelope(with_files("a1.jpg", text="", uuid=None))
+    assert client._handle_envelope(with_files("a1.jpg", text="", uuid=None)) is None
+    assert len(rows()) == 2
+
+
+def test_a_known_number_tells_a_different_uuid_apart_in_a_later_import(files):
+    client = SignalClient(account=OWN)
+    client._handle_envelope(with_files("a1.jpg", text=""))
+    assert store.save_message(message("", sender=OTHER_UUID), OWN)
+    assert len(rows()) == 2
 
 
 # ── same millisecond, authors named differently ──────────────────────────────
@@ -147,10 +196,9 @@ NOTHING = {
 }
 
 
-@pytest.mark.parametrize("delete", sorted(NOTHING))
-def test_a_delete_that_removes_nothing_touches_nothing(delete):
-    if delete != "clear":
-        store.save_message(message("stays"), OWN)
+@pytest.mark.parametrize("delete", ["conversation", "prune"])
+def test_a_delete_that_removes_nothing_keeps_the_copy_and_the_sync_marks(delete):
+    store.save_message(message("stays"), OWN)
     store.set_meta("desktop_last_received", "5")
     backup = store._backup_path()
     backup.write_text("copy")
@@ -158,3 +206,61 @@ def test_a_delete_that_removes_nothing_touches_nothing(delete):
     assert NOTHING[delete]() == 0
     assert backup.exists() and config.FAILED_ENVELOPES_FILE.exists()
     assert store.get_meta("desktop_deleted_at") is None and store.get_meta("desktop_delete_floor") is None
+
+
+def test_clearing_an_empty_store_still_removes_the_copies():
+    store.set_meta("desktop_last_received", "5")
+    backup = store._backup_path()
+    store.init_db()
+    backup.write_text("copy")
+    config.FAILED_ENVELOPES_FILE.write_text("{}\n")
+    assert store.clear_store() == 0
+    assert not backup.exists() and not config.FAILED_ENVELOPES_FILE.exists()
+    assert store.get_meta("desktop_deleted_at") is None
+
+
+# ── set-aside envelopes of what a delete covers ──────────────────────────────
+
+def incoming(text, source=ALICE, group=None, ts=TS):
+    data = {"timestamp": ts, "message": text} | ({"groupInfo": {"groupId": group}} if group else {})
+    return json.dumps({"envelope": {"source": source, "timestamp": ts, "dataMessage": data}})
+
+
+def sent(text, to, ts=TS):
+    return json.dumps({"envelope": {"source": OWN, "timestamp": ts, "syncMessage": {
+        "sentMessage": {"timestamp": ts, "destination": to, "message": text}}}})
+
+
+def set_aside(*lines):
+    store.init_db()
+    config.FAILED_ENVELOPES_FILE.write_text("".join(line + "\n" for line in lines))
+
+
+def left():
+    path = config.FAILED_ENVELOPES_FILE
+    return path.read_text().splitlines() if path.exists() else []
+
+
+OTHER = "+15550000002"
+
+
+def test_deleting_a_conversation_without_rows_still_drops_its_set_aside_envelopes():
+    keep = [incoming("another", source=OTHER), incoming("in a group", group=GROUP), sent("to another", OTHER)]
+    set_aside(incoming("secret"), sent("secret too", ALICE), '{"envelope": {"source": "%s", "cut' % ALICE, *keep)
+    mark = store.deletion_mark()
+    assert store.delete_conversation_messages(ALICE, OWN) == 0
+    assert left() == keep and store.deletion_mark() != mark
+
+
+def test_deleting_a_group_without_rows_drops_only_its_envelopes():
+    keep = [incoming("direct")]
+    set_aside(incoming("in the group", group=GROUP), *keep)
+    store.delete_conversation_messages(GROUP, OWN)
+    assert left() == keep
+
+
+def test_pruning_without_rows_still_drops_old_set_aside_envelopes():
+    new = incoming("new", ts=int(datetime.now().timestamp() * 1000))
+    set_aside(incoming("old"), new)
+    assert store.prune_old_messages(days=30) == 0
+    assert left() == [new]
