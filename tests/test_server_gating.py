@@ -341,3 +341,10 @@ def test_vote_preview_says_when_the_options_cannot_be_shown(client):
     question = _question("vote_poll")
     assert "options cannot be shown" in question and "count from 0" in question
     assert "Voting for poll option" not in question
+
+
+@pytest.mark.parametrize("username,shown", [("leaked.words", "username: leaked.words"), ("", "username: (empty)")])
+def test_the_new_username_is_shown_as_what_it_is(client, username, shown):
+    lines = server._send_summary("update_account", {"username": username})
+    assert shown in lines
+    assert not any("ignored by this tool" in line for line in lines)

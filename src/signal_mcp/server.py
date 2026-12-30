@@ -2505,10 +2505,12 @@ def _send_summary(
             f"Not sent now: approving schedules it for {_indented(arguments.get('send_at'))} (local time). "
             "It can then be sent automatically, without asking again."
         )
+    # a settings tool has no destination: its username is the value being set
+    addressing = () if name in _SETTINGS else _DEST_KEYS
     lines += [f"{key}: {_named(arguments[key])} (ignored by this tool, not a destination)"
-              for key in _DEST_KEYS if key not in dest_keys and arguments.get(key)]
+              for key in addressing if key not in dest_keys and arguments.get(key)]
     rendered = {key: _argument_lines(key, value) for key, value in arguments.items()
-                if key not in dest_keys and key not in _DEST_KEYS}
+                if key not in dest_keys and key not in addressing}
     for key in sorted(rendered, key=lambda k: _preview_rank(k, rendered[k])):
         lines += rendered[key]
     author, timestamp = arguments.get("quote_author"), arguments.get("quote_timestamp")
