@@ -691,7 +691,7 @@ def _run_desktop_import(db_path: Path, config_path: Path, progress_cb, since_ms:
         _IMPORT_CHUNK = 500
         for start in range(0, total, _IMPORT_CHUNK):
             chunk = messages[start:start + _IMPORT_CHUNK]
-            n_imported, n_skipped = _store.save_messages_batch(chunk)
+            n_imported, n_skipped = _store.save_messages_batch(chunk, own_number)
             imported += n_imported
             skipped += n_skipped
             for msg in chunk:

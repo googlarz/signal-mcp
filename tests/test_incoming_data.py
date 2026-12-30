@@ -308,7 +308,7 @@ def test_extras_round_trip_single_and_batch():
     ts = datetime(2024, 1, 1)
     _store_mod.save_message(Message(id="a", sender=ALICE, body="￼ hi", timestamp=ts,
                                     extras=EXTRAS))
-    _store_mod.save_messages_batch([Message(id="b", sender=ALICE, body="plain", timestamp=ts,
+    _store_mod.save_messages_batch([Message(id="b", sender=ALICE, body="plain", timestamp=ts.replace(second=1),
                                             extras={"sticker": {"pack_id": "p"}})])
     got = {m.id: m.extras for m in _store_mod.get_conversation(ALICE)}
     assert got == {"a": EXTRAS, "b": {"sticker": {"pack_id": "p"}}}

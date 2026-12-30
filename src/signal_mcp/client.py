@@ -1061,7 +1061,7 @@ class SignalClient:
     async def _store_sent(self, message: Message) -> str | None:
         """Save a message that has gone out. The send worked either way, so a store failure is a warning."""
         try:
-            await asyncio.to_thread(_store.save_message, message)
+            await asyncio.to_thread(_store.save_message, message, self.account)
         except Exception as e:
             logger.warning("sent message could not be saved locally: %s", e)
             return f"The message was sent, but it could not be saved in the local store ({e})."
@@ -1483,7 +1483,7 @@ class SignalClient:
             msg = self._parse_envelope(envelope)
             if msg:
                 if not msg.receipt_type:
-                    await asyncio.to_thread(_store.save_message, msg)
+                    await asyncio.to_thread(_store.save_message, msg, self.account)
                 messages.append(msg)
         return messages
 
@@ -1599,7 +1599,7 @@ class SignalClient:
             msg = self._parse_envelope(envelope)
             if msg:
                 if not msg.receipt_type:
-                    await asyncio.to_thread(_store.save_message, msg)
+                    await asyncio.to_thread(_store.save_message, msg, self.account)
                 messages.append(msg)
         return messages
 
@@ -1628,8 +1628,8 @@ class SignalClient:
         sync = data.get("syncMessage")
         if sync:
             sent = sync.get("sentMessage")
-            if not sent or sent.get("remoteDelete") or sent.get("adminDelete"):
-                return None  # read/delivered sync or a delete — not a message we store
+            if not sent or sent.get("remoteDelete") or sent.get("adminDelete") or sent.get("reaction"):
+                return None  # read/delivered sync, a delete or a reaction — not a message we store
             data_message = sent
             sender = self.account  # it was sent by us
             ts_ms = sent.get("timestamp", ts_ms)

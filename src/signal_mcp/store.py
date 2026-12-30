@@ -3,6 +3,7 @@
 import csv
 import io
 import json
+import re
 import sqlite3
 import stat
 import threading
@@ -218,71 +219,97 @@ def _extras_json(msg: Message) -> str | None:
     return json.dumps(msg.extras) if msg.extras else None
 
 
-def save_message(msg: Message) -> bool:
-    """Save a message. Returns True if new, False if already stored (duplicate id)."""
-    init_db()
-    with _db(immediate=True) as conn:
-        # Outgoing messages are always read; incoming start as unread
-        is_read = 1 if msg.recipient is not None else int(msg.is_read)
-        cur = conn.execute(
-            "INSERT OR IGNORE INTO messages"
-            " (id, sender, recipient, body, timestamp, group_id, quote_id, is_read, extras)"
-            " VALUES (?,?,?,?,?,?,?,?,?)",
-            (msg.id, msg.sender, msg.recipient, msg.body,
-             int(msg.timestamp.timestamp() * 1000),
-             msg.group_id, msg.quote_id, is_read, _extras_json(msg)),
+# Identifiers that can prove two authors (or recipients) are different people: only two of one kind.
+_COMPARABLE = (
+    re.compile(r"\+\d+"),
+    re.compile(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"),
+)
+
+
+def _differ(a: str | None, b: str | None) -> bool:
+    return any(p.fullmatch(a or "") and p.fullmatch(b or "") and a.lower() != b.lower() for p in _COMPARABLE)
+
+
+def _same_message(a: tuple, b: tuple, own_number: str) -> bool:
+    """Whether two (sender, recipient, group_id) with one timestamp are one message.
+
+    Yes unless provably not: a live capture names an author by number and a Signal Desktop import
+    names the same one by UUID, so identifiers of different kinds must not count as two people.
+    """
+    (a_from, a_to, a_group), (b_from, b_to, b_group) = a, b
+    if (a_group or None) != (b_group or None):
+        return False
+    if own_number and (a_from in (own_number, "me")) != (b_from in (own_number, "me")):
+        return False
+    if _differ(a_from, b_from):
+        return False
+    return bool(a_group) or not _differ(a_to, b_to)  # a recipient is only set on what we sent
+
+
+def _insert(conn: sqlite3.Connection, msg: Message, own_number: str) -> bool:
+    """Store *msg* unless it is already there; msg.id becomes the id it was stored under.
+
+    The caller holds the write lock, so nothing can slip in between the look-up and the insert.
+    """
+    ts = int(msg.timestamp.timestamp() * 1000)
+    identity = (msg.sender, msg.recipient, msg.group_id)
+    for row in conn.execute("SELECT sender, recipient, group_id FROM messages WHERE timestamp = ?", (ts,)):
+        if _same_message(identity, tuple(row), own_number):
+            return False
+    new_id = msg.id
+    if new_id == str(ts):  # another message of this millisecond may hold it
+        n = 1
+        while conn.execute("SELECT 1 FROM messages WHERE id = ?", (new_id,)).fetchone():
+            n += 1
+            new_id = f"{ts}_{n}"
+    # Outgoing messages are always read; incoming start as unread
+    is_read = 1 if msg.recipient is not None else int(msg.is_read)
+    cur = conn.execute(
+        "INSERT OR IGNORE INTO messages"
+        " (id, sender, recipient, body, timestamp, group_id, quote_id, is_read, extras)"
+        " VALUES (?,?,?,?,?,?,?,?,?)",
+        (new_id, msg.sender, msg.recipient, msg.body, ts, msg.group_id, msg.quote_id, is_read,
+         _extras_json(msg)),
+    )
+    if cur.rowcount == 0:
+        return False  # duplicate id -- AFTER INSERT trigger did NOT fire, FTS unchanged
+    msg.id = new_id
+    if msg.attachments:
+        conn.executemany(
+            "INSERT INTO attachments"
+            " (message_id, content_type, filename, local_path, size) VALUES (?,?,?,?,?)",
+            [(new_id, att.content_type, att.filename, att.local_path, att.size) for att in msg.attachments],
         )
-        if cur.rowcount == 0:
-            return False  # duplicate — AFTER INSERT trigger did NOT fire, FTS unchanged
-        if msg.attachments:
-            conn.executemany(
-                "INSERT INTO attachments"
-                " (message_id, content_type, filename, local_path, size) VALUES (?,?,?,?,?)",
-                [
-                    (msg.id, att.content_type, att.filename, att.local_path, att.size)
-                    for att in msg.attachments
-                ],
-            )
     return True
 
 
-def save_messages_batch(messages: list[Message]) -> tuple[int, int]:
+def save_message(msg: Message, own_number: str = "") -> bool:
+    """Save a message. Returns True if new, False if already stored.
+
+    own_number: this account's number, which tells its own messages from everyone else's.
+    """
+    init_db()
+    with _db(immediate=True) as conn:
+        return _insert(conn, msg, own_number)
+
+
+def save_messages_batch(
+    messages: list[Message], own_number: str = "", inserted: list[Message] | None = None,
+) -> tuple[int, int]:
     """Save multiple messages in a single transaction. Returns (imported, skipped) counts.
 
-    Same INSERT OR IGNORE dedup semantics as save_message(), but avoids one
-    commit per message — used by bulk imports (e.g. Signal Desktop import)
-    where thousands of per-message commits would dominate runtime.
+    Same dedup as save_message(), but avoids one commit per message -- used by bulk imports
+    (e.g. Signal Desktop import) where thousands of per-message commits would dominate runtime.
+    inserted: if given, the messages that were new are appended to it.
     """
     if not messages:
         return 0, 0
     init_db()
-    imported = 0
-    skipped = 0
     with _db(immediate=True) as conn:
-        for msg in messages:
-            is_read = 1 if msg.recipient is not None else int(msg.is_read)
-            cur = conn.execute(
-                "INSERT OR IGNORE INTO messages"
-                " (id, sender, recipient, body, timestamp, group_id, quote_id, is_read, extras)"
-                " VALUES (?,?,?,?,?,?,?,?,?)",
-                (msg.id, msg.sender, msg.recipient, msg.body,
-                 int(msg.timestamp.timestamp() * 1000),
-                 msg.group_id, msg.quote_id, is_read, _extras_json(msg)),
-            )
-            if cur.rowcount == 0:
-                skipped += 1
-                continue
-            imported += 1
-            if msg.attachments:
-                conn.executemany(
-                    "INSERT INTO attachments"
-                    " (message_id, content_type, filename, local_path, size) VALUES (?,?,?,?,?)",
-                    [
-                        (msg.id, att.content_type, att.filename, att.local_path, att.size)
-                        for att in msg.attachments
-                    ],
-                )
-    return imported, skipped
+        new = [msg for msg in messages if _insert(conn, msg, own_number)]
+    if inserted is not None:
+        inserted += new
+    return len(new), len(messages) - len(new)
 
 
 def _conversation_where(recipient: str, own_number: str = "") -> tuple[str, list]:
@@ -406,18 +433,22 @@ def get_message_body(timestamp_ms: int, sender: str) -> str | None:
     return row["body"] if row else None
 
 
-def update_message_body(target_timestamp_ms: int, new_body: str, sender: str | None = None) -> None:
-    """Update a stored message's body after an edit. Also syncs FTS index.
+def update_message_body(
+    target_timestamp_ms: int, new_body: str, sender: str | list[str | None] | None = None,
+) -> bool:
+    """Update a stored message's body after an edit. Also syncs FTS index. True if it was found.
 
-    sender: if provided, restricts the update to messages from this sender, preventing
+    sender: the author's identifier(s); restricts the update to that author, preventing
     accidental collision when two messages have the same millisecond timestamp.
     """
+    senders = [s for s in (sender if isinstance(sender, list) else [sender]) if s]
     init_db()
     with _db(immediate=True) as conn:
-        if sender:
+        if senders:
             row = conn.execute(
-                "SELECT rowid, id, sender, body FROM messages WHERE timestamp = ? AND sender = ?",
-                (target_timestamp_ms, sender),
+                "SELECT rowid, id, sender, body FROM messages"
+                f" WHERE timestamp = ? AND sender IN ({','.join('?' * len(senders))})",
+                (target_timestamp_ms, *senders),
             ).fetchone()
         else:
             # No sender to disambiguate: only proceed if exactly one message shares
@@ -430,7 +461,7 @@ def update_message_body(target_timestamp_ms: int, new_body: str, sender: str | N
             ).fetchall()
             row = rows[0] if len(rows) == 1 else None
         if not row:
-            return
+            return False
         conn.execute("UPDATE messages SET body = ? WHERE id = ?", (new_body, row["id"]))
         # Sync FTS: remove stale entry, insert updated
         conn.execute(
@@ -441,6 +472,7 @@ def update_message_body(target_timestamp_ms: int, new_body: str, sender: str | N
             "INSERT INTO messages_fts(rowid, id, body, sender) VALUES (?, ?, ?, ?)",
             (row["rowid"], row["id"], new_body, row["sender"]),
         )
+    return True
 
 
 def mark_deleted(target_timestamp_ms: int | None, senders: list, flag: dict) -> bool:
